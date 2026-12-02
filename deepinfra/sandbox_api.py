@@ -14,7 +14,8 @@
 
 Only paths under /workspace are readable/writable through fs, and /workspace is
 the only directory that survives stop/start -- everything else reverts to the
-base image.
+sandbox's image. Pass image="python:3.12-slim" (any public image with /bin/sh)
+to boot from your own image instead of the default one.
 
 Every network method has an async twin prefixed with "a" (exec/aexec,
 create/acreate, ...).
@@ -36,6 +37,8 @@ from .clients.deepinfra import DeepInfraClient, RequestSpec, default_client
 
 _SANDBOXES = "/v1/sandboxes"
 _DEFAULT_WAIT_TIMEOUT = 300.0
+# The server gives a custom image's first pull up to 480 s.
+_IMAGE_WAIT_TIMEOUT = 600.0
 _DEFAULT_EXEC_TIMEOUT = 60
 _EXEC_HTTP_GRACE = 30.0
 
@@ -89,6 +92,11 @@ class Sandbox:
     def provider(self) -> str:
         return self._info.provider
 
+    @property
+    def fail_reason(self) -> str:
+        """Why the sandbox failed; empty unless its state is "failed"."""
+        return self._info.fail_reason
+
     def __repr__(self) -> str:
         return f"Sandbox(id={self.id!r}, state={self.state!r}, plan={self.plan!r})"
 
@@ -99,18 +107,24 @@ class Sandbox:
         cls,
         *,
         plan: str = "",
+        image: str = "",
         timeout: Duration | None = None,
         tags: Mapping[str, str] | None = None,
         wait: bool = True,
-        wait_timeout: float = _DEFAULT_WAIT_TIMEOUT,
+        wait_timeout: float | None = None,
         client: DeepInfraClient | None = None,
     ) -> Sandbox:
-        """Create a sandbox; by default block until it is running."""
+        """Create a sandbox; by default block until it is running.
+
+        ``image`` boots a public container image instead of the default one.
+        ``wait_timeout`` defaults to 300 s, or 600 s with an image, whose first
+        pull can take minutes.
+        """
         client = client or default_client()
-        reply = client.request(cls._create_spec(plan, timeout, tags)).json()
+        reply = client.request(cls._create_spec(plan, image, timeout, tags)).json()
         sandbox = cls(SandboxInfo(sandbox_id=reply["sandbox_id"]), client=client)
         if wait:
-            sandbox.wait_until_running(timeout=wait_timeout)
+            sandbox.wait_until_running(timeout=_wait_timeout(wait_timeout, image))
         else:
             sandbox.refresh()
         return sandbox
@@ -120,17 +134,20 @@ class Sandbox:
         cls,
         *,
         plan: str = "",
+        image: str = "",
         timeout: Duration | None = None,
         tags: Mapping[str, str] | None = None,
         wait: bool = True,
-        wait_timeout: float = _DEFAULT_WAIT_TIMEOUT,
+        wait_timeout: float | None = None,
         client: DeepInfraClient | None = None,
     ) -> Sandbox:
         client = client or default_client()
-        reply = (await client.arequest(cls._create_spec(plan, timeout, tags))).json()
+        reply = (
+            await client.arequest(cls._create_spec(plan, image, timeout, tags))
+        ).json()
         sandbox = cls(SandboxInfo(sandbox_id=reply["sandbox_id"]), client=client)
         if wait:
-            await sandbox.await_until_running(timeout=wait_timeout)
+            await sandbox.await_until_running(timeout=_wait_timeout(wait_timeout, image))
         else:
             await sandbox.arefresh()
         return sandbox
@@ -213,15 +230,14 @@ class Sandbox:
         )
         return self
 
-    def wait_until_running(self, timeout: float = _DEFAULT_WAIT_TIMEOUT) -> Sandbox:
+    def wait_until_running(self, timeout: float | None = None) -> Sandbox:
+        """``timeout`` defaults to 300 s, or 600 s for a custom image."""
         return self._wait_for_state(_RUNNING, timeout)
 
     def wait_until_stopped(self, timeout: float = _DEFAULT_WAIT_TIMEOUT) -> Sandbox:
         return self._wait_for_state(_STOPPED, timeout)
 
-    async def await_until_running(
-        self, timeout: float = _DEFAULT_WAIT_TIMEOUT
-    ) -> Sandbox:
+    async def await_until_running(self, timeout: float | None = None) -> Sandbox:
         return await self._await_for_state(_RUNNING, timeout)
 
     async def await_until_stopped(
@@ -248,15 +264,14 @@ class Sandbox:
         if wait:
             await self.await_until_stopped(timeout=wait_timeout)
 
-    def start(
-        self, *, wait: bool = True, wait_timeout: float = _DEFAULT_WAIT_TIMEOUT
-    ) -> None:
+    def start(self, *, wait: bool = True, wait_timeout: float | None = None) -> None:
+        """Start a stopped sandbox; on another node a custom image is pulled again."""
         self._client.request(_op_spec(self.id, "start"))
         if wait:
             self.wait_until_running(timeout=wait_timeout)
 
     async def astart(
-        self, *, wait: bool = True, wait_timeout: float = _DEFAULT_WAIT_TIMEOUT
+        self, *, wait: bool = True, wait_timeout: float | None = None
     ) -> None:
         await self._client.arequest(_op_spec(self.id, "start"))
         if wait:
@@ -316,37 +331,42 @@ class Sandbox:
 
     # -- internals --
 
-    def _wait_for_state(self, target: str, timeout: float) -> Sandbox:
-        deadline = time.monotonic() + timeout
+    def _wait_for_state(self, target: str, timeout: float | None) -> Sandbox:
+        started = time.monotonic()
         for delay in backoff_delays():
             self.refresh()
             self._check_wait_state(target)
             if self.state == target:
                 return self
-            if time.monotonic() + delay > deadline:
-                raise self._wait_timeout_error(target, timeout)
+            # Set after a refresh: a handle that has not loaded yet has no image.
+            limit = _wait_timeout(timeout, self.image)
+            if time.monotonic() + delay > started + limit:
+                raise self._wait_timeout_error(target, limit)
             time.sleep(delay)
         raise AssertionError("unreachable")
 
-    async def _await_for_state(self, target: str, timeout: float) -> Sandbox:
+    async def _await_for_state(self, target: str, timeout: float | None) -> Sandbox:
         import asyncio
 
-        deadline = time.monotonic() + timeout
+        started = time.monotonic()
         for delay in backoff_delays():
             await self.arefresh()
             self._check_wait_state(target)
             if self.state == target:
                 return self
-            if time.monotonic() + delay > deadline:
-                raise self._wait_timeout_error(target, timeout)
+            limit = _wait_timeout(timeout, self.image)
+            if time.monotonic() + delay > started + limit:
+                raise self._wait_timeout_error(target, limit)
             await asyncio.sleep(delay)
         raise AssertionError("unreachable")
 
     def _check_wait_state(self, target: str) -> None:
         if self.state in _TERMINAL_STATES and self.state != target:
+            reason = f": {self.fail_reason}" if self.fail_reason else ""
             raise SandboxFailedError(
-                f"Sandbox {self.id} entered state {self.state!r}",
+                f"Sandbox {self.id} entered state {self.state!r}{reason}",
                 sandbox_id=self.id,
+                fail_reason=self.fail_reason,
             )
 
     def _wait_timeout_error(self, target: str, timeout: float) -> SandboxTimeoutError:
@@ -375,18 +395,18 @@ class Sandbox:
     @staticmethod
     def _create_spec(
         plan: str,
+        image: str,
         timeout: Duration | None,
         tags: Mapping[str, str] | None,
     ) -> RequestSpec:
-        return RequestSpec(
-            "POST",
-            _SANDBOXES,
-            json={
-                "plan": plan,
-                "tags": dict(tags or {}),
-                "timeout_seconds": parse_duration(timeout) if timeout is not None else 0,
-            },
-        )
+        body: dict[str, Any] = {
+            "plan": plan,
+            "tags": dict(tags or {}),
+            "timeout_seconds": parse_duration(timeout) if timeout is not None else 0,
+        }
+        if image:
+            body["image"] = image
+        return RequestSpec("POST", _SANDBOXES, json=body)
 
     @classmethod
     def _from_list(
@@ -441,6 +461,12 @@ class SandboxFS:
 
     def _content_path(self) -> str:
         return _id_path(self._sandbox.id, "fs", "content")
+
+
+def _wait_timeout(wait_timeout: float | None, image: str) -> float:
+    if wait_timeout is not None:
+        return wait_timeout
+    return _IMAGE_WAIT_TIMEOUT if image else _DEFAULT_WAIT_TIMEOUT
 
 
 def _id_path(sandbox_id: str, *suffix: str) -> str:

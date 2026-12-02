@@ -9,7 +9,8 @@ on:
 jobs:
   checks:
     if: github.event.pull_request.draft == false
-    runs-on: ubuntu-latest
+    # setup-python has no Python 3.9 for Ubuntu 26.04 (ubuntu-latest).
+    runs-on: ubuntu-24.04
 
     strategy:
       matrix:
