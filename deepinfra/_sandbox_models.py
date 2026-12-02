@@ -15,6 +15,7 @@ class SandboxInfo(pydantic.BaseModel):
     tags: dict[str, str] = pydantic.Field(default_factory=dict)
     created_at: int = 0
     provider: str = ""
+    fail_reason: str = ""
 
     model_config = pydantic.ConfigDict(extra="ignore")
 

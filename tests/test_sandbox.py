@@ -26,6 +26,7 @@ def _info(state="running", **kw):
         "tags": kw.get("tags", {}),
         "created_at": 1,
         "provider": "kata-qemu",
+        "fail_reason": kw.get("fail_reason", ""),
     }
 
 
@@ -77,12 +78,33 @@ def test_from_id_empty_raises(client):
 
 
 @respx.mock
-def test_create_failed_state_raises(client):
+@pytest.mark.parametrize("image, wait_timeout", [("", 300.0), ("python:3.12-slim", 600.0)])
+def test_create_sends_an_image_only_when_given_and_waits_longer_for_one(
+    client, monkeypatch, image, wait_timeout
+):
+    create = respx.post(f"{BASE_URL}/v1/sandboxes").respond(json={"sandbox_id": SB_ID})
+    waited = []
+    monkeypatch.setattr(
+        Sandbox, "wait_until_running", lambda self, timeout: waited.append(timeout)
+    )
+    Sandbox.create(image=image, client=client)
+    body = json.loads(create.calls.last.request.content)
+    assert body.get("image") == (image or None)
+    assert waited == [wait_timeout]
+
+
+@respx.mock
+def test_create_failed_state_raises_with_the_reason(client):
+    reason = "Container failed to start (StartError)"
     respx.post(f"{BASE_URL}/v1/sandboxes").respond(json={"sandbox_id": SB_ID})
-    respx.get(f"{BASE_URL}/v1/sandboxes/{SB_ID}").respond(json=_info("failed"))
-    with pytest.raises(SandboxFailedError, match="failed") as excinfo:
-        Sandbox.create(client=client)
+    respx.get(f"{BASE_URL}/v1/sandboxes/{SB_ID}").respond(
+        json=_info("failed", fail_reason=reason)
+    )
+    with pytest.raises(SandboxFailedError, match=r"failed.*StartError") as excinfo:
+        Sandbox.create(image="gcr.io/distroless/static-debian12", client=client)
     assert excinfo.value.sandbox_id == SB_ID
+    assert excinfo.value.fail_reason == reason
+    assert Sandbox.from_id(SB_ID, client=client).fail_reason == reason
 
 
 @respx.mock

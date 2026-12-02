@@ -43,9 +43,27 @@ sb.terminate()   # deletes the sandbox (stays fetchable by id as "deleted" brief
 ```
 
 `/workspace` is the only location `fs` accepts, and the only one that survives
-`stop()`/`start()` — the rest of the filesystem comes back from the base image, so
+`stop()`/`start()` — the rest of the filesystem comes back from the sandbox's image, so
 packages installed at runtime are gone after a restart. Sandboxes also auto-stop
 once idle for `timeout` (1 hour by default), which has the same effect.
+
+### Custom images
+
+Boot from a public container image instead of the default one:
+
+```python
+sb = Sandbox.create(image="python:3.12-slim")
+print(sb.image)   # docker.io/library/python:3.12-slim@sha256:...
+```
+
+The image comes from Docker Hub, `ghcr.io`, `quay.io`, `gcr.io`,
+`public.ecr.aws`, `mcr.microsoft.com` or `nvcr.io`. It needs `/bin/sh`
+(busybox is enough) and may be at most 4 GiB compressed and 20 GB unpacked.
+It is pinned to its linux/amd64 digest at create, so `start()` later runs the
+same image. Commands run as root, and the image's `ENTRYPOINT` and `CMD` are
+not run. A first pull can take minutes, so with an image `create()` waits up
+to 600 s by default. An image that cannot start leaves the sandbox `failed`,
+and `SandboxFailedError.fail_reason` (or `sb.fail_reason`) says why.
 
 Every network method has an async twin prefixed with `a`:
 
@@ -88,7 +106,8 @@ Errors are typed: `AuthenticationError` (401), `NotFoundError` (404),
 an alias), `CapacityError` (503), plus SDK-side `SandboxTimeoutError` /
 `SandboxFailedError` / `CommandFailedError`. If `Sandbox.create(wait=True)`
 fails while waiting, the raised error carries `.sandbox_id` so you can
-inspect or terminate the sandbox it created.
+inspect or terminate the sandbox it created; `SandboxFailedError` also
+carries the server's `.fail_reason`.
 
 Roadmap (API designed, lands in an upcoming release): `exec_stream` (live
 output), `snapshot()` / `Sandbox.from_snapshot()`, `expose_port()`,

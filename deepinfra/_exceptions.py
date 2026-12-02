@@ -182,7 +182,18 @@ class SandboxTimeoutError(SandboxWaitError):
 
 
 class SandboxFailedError(SandboxWaitError):
-    """The sandbox entered a terminal failed/deleted state."""
+    """The sandbox entered a terminal failed/deleted state.
+
+    ``fail_reason`` is the server's reason, e.g. why a custom image did not start.
+    """
+
+    fail_reason: str
+
+    def __init__(
+        self, message: str, *, sandbox_id: str | None = None, fail_reason: str = ""
+    ) -> None:
+        super().__init__(message, sandbox_id=sandbox_id)
+        self.fail_reason = fail_reason
 
 
 class SandboxExecError(SandboxError):

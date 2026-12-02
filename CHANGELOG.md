@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.4.0 (2026-12-02)
+
+- New: `Sandbox.create()` / `acreate()` take `image` again, now that the
+  server accepts one: any public image from Docker Hub, `ghcr.io`, `quay.io`,
+  `gcr.io`, `public.ecr.aws`, `mcr.microsoft.com` or `nvcr.io` that has
+  `/bin/sh`. The server pins it to its linux/amd64 digest, which
+  `Sandbox.image` reports. With an image, `wait_timeout` defaults to 600 s
+  instead of 300 s, for `create()` and for `start()`.
+- New: `Sandbox.fail_reason`. `SandboxFailedError` carries it as
+  `.fail_reason` and in its message, so a custom image that cannot start says
+  why.
+
 ## 0.3.0 (2026-08-12)
 
 - Breaking: `Sandbox.create()` / `acreate()` no longer take `image`. The server
