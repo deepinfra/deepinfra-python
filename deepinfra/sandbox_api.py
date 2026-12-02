@@ -230,15 +230,14 @@ class Sandbox:
         )
         return self
 
-    def wait_until_running(self, timeout: float = _DEFAULT_WAIT_TIMEOUT) -> Sandbox:
+    def wait_until_running(self, timeout: float | None = None) -> Sandbox:
+        """``timeout`` defaults to 300 s, or 600 s for a custom image."""
         return self._wait_for_state(_RUNNING, timeout)
 
     def wait_until_stopped(self, timeout: float = _DEFAULT_WAIT_TIMEOUT) -> Sandbox:
         return self._wait_for_state(_STOPPED, timeout)
 
-    async def await_until_running(
-        self, timeout: float = _DEFAULT_WAIT_TIMEOUT
-    ) -> Sandbox:
+    async def await_until_running(self, timeout: float | None = None) -> Sandbox:
         return await self._await_for_state(_RUNNING, timeout)
 
     async def await_until_stopped(
@@ -269,16 +268,14 @@ class Sandbox:
         """Start a stopped sandbox; on another node a custom image is pulled again."""
         self._client.request(_op_spec(self.id, "start"))
         if wait:
-            self.wait_until_running(timeout=_wait_timeout(wait_timeout, self.image))
+            self.wait_until_running(timeout=wait_timeout)
 
     async def astart(
         self, *, wait: bool = True, wait_timeout: float | None = None
     ) -> None:
         await self._client.arequest(_op_spec(self.id, "start"))
         if wait:
-            await self.await_until_running(
-                timeout=_wait_timeout(wait_timeout, self.image)
-            )
+            await self.await_until_running(timeout=wait_timeout)
 
     def terminate(self) -> None:
         self._client.request(_delete_spec(self.id))
@@ -334,29 +331,32 @@ class Sandbox:
 
     # -- internals --
 
-    def _wait_for_state(self, target: str, timeout: float) -> Sandbox:
-        deadline = time.monotonic() + timeout
+    def _wait_for_state(self, target: str, timeout: float | None) -> Sandbox:
+        started = time.monotonic()
         for delay in backoff_delays():
             self.refresh()
             self._check_wait_state(target)
             if self.state == target:
                 return self
-            if time.monotonic() + delay > deadline:
-                raise self._wait_timeout_error(target, timeout)
+            # Set after a refresh: a handle that has not loaded yet has no image.
+            limit = _wait_timeout(timeout, self.image)
+            if time.monotonic() + delay > started + limit:
+                raise self._wait_timeout_error(target, limit)
             time.sleep(delay)
         raise AssertionError("unreachable")
 
-    async def _await_for_state(self, target: str, timeout: float) -> Sandbox:
+    async def _await_for_state(self, target: str, timeout: float | None) -> Sandbox:
         import asyncio
 
-        deadline = time.monotonic() + timeout
+        started = time.monotonic()
         for delay in backoff_delays():
             await self.arefresh()
             self._check_wait_state(target)
             if self.state == target:
                 return self
-            if time.monotonic() + delay > deadline:
-                raise self._wait_timeout_error(target, timeout)
+            limit = _wait_timeout(timeout, self.image)
+            if time.monotonic() + delay > started + limit:
+                raise self._wait_timeout_error(target, limit)
             await asyncio.sleep(delay)
         raise AssertionError("unreachable")
 

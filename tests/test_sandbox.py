@@ -1,4 +1,5 @@
 import json
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -8,8 +9,10 @@ from deepinfra import (
     NotFoundError,
     Sandbox,
     SandboxFailedError,
+    SandboxInfo,
     SandboxTimeoutError,
     TooManySandboxesError,
+    sandbox_api,
 )
 
 from .conftest import BASE_URL
@@ -105,6 +108,25 @@ def test_create_failed_state_raises_with_the_reason(client):
     assert excinfo.value.sandbox_id == SB_ID
     assert excinfo.value.fail_reason == reason
     assert Sandbox.from_id(SB_ID, client=client).fail_reason == reason
+
+
+@respx.mock
+@pytest.mark.parametrize("image, waited", [("", 300), ("python@sha256:ab", 600)])
+def test_wait_until_running_waits_longer_for_an_image_by_default(
+    client, monkeypatch, image, waited
+):
+    respx.get(f"{BASE_URL}/v1/sandboxes/{SB_ID}").respond(
+        json=_info("starting", image=image)
+    )
+    now = [0.0]
+    clock = SimpleNamespace(
+        monotonic=lambda: now[0], sleep=lambda s: now.__setitem__(0, now[0] + s)
+    )
+    monkeypatch.setattr(sandbox_api, "time", clock)
+    sandbox = Sandbox(SandboxInfo(sandbox_id=SB_ID), client=client)
+    with pytest.raises(SandboxTimeoutError, match=f"after {waited}s"):
+        sandbox.wait_until_running()
+    assert waited - 4 < now[0] <= waited
 
 
 @respx.mock
