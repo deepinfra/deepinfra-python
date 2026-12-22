@@ -62,7 +62,7 @@ The image comes from Docker Hub, `ghcr.io`, `quay.io`, `gcr.io`,
 It is pinned to its linux/amd64 digest at create, so `start()` later runs the
 same image. Commands run as root, and the image's `ENTRYPOINT` and `CMD` are
 not run. A first pull can take minutes, so with an image `create()` waits up
-to 600 s by default. An image that cannot start leaves the sandbox `failed`,
+to 720 s by default. An image that cannot start leaves the sandbox `failed`,
 and `SandboxFailedError.fail_reason` (or `sb.fail_reason`) says why.
 
 ### Network rules
@@ -88,11 +88,39 @@ rule other than `public` takes longer to create.
 `allowlist` limits where a sandbox connects, not what leaves it. Keep API keys
 with the `compute:sandbox` scope out of it: such a key can change the rule.
 
+### Live output
+
+`exec()` returns when the command ends. `exec_stream()` yields the output while
+the command runs; the last event carries the exit code:
+
+```python
+for event in sb.exec_stream("bash", "-c", "for i in 1 2 3; do echo step $i; sleep 1; done"):
+    if event.type == "exit":
+        print("exit code", event.returncode)
+    else:   # "stdout" or "stderr"
+        print(event.data, end="", flush=True)
+```
+
+Leaving the loop early does not stop the command: it runs in the sandbox until
+it exits or reaches its `timeout` (60 s by default).
+
+### Docker
+
+`docker` and `docker compose` work in the default image, through `exec()`:
+
+```python
+print(sb.exec("docker", "run", "--rm", "hello-world", timeout="5m").stdout)
+```
+
+See the [docs](https://docs.deepinfra.com/sandboxes/overview#docker).
+
 Every method that calls the API has an async twin prefixed with `a`:
 
 ```python
 sb = await Sandbox.acreate(plan="small")
 r = await sb.aexec("uname", "-a")
+async for event in sb.aexec_stream("uname", "-a"):   # no await here
+    print(event.type, event.data)
 await sb.aterminate()
 ```
 
@@ -133,9 +161,8 @@ fails while waiting, the raised error carries `.sandbox_id` so you can
 inspect or terminate the sandbox it created; `SandboxFailedError` also
 carries the server's `.fail_reason`.
 
-Roadmap (API designed, lands in an upcoming release): `exec_stream` (live
-output), `snapshot()` / `Sandbox.from_snapshot()`, `expose_port()`,
-`fs.upload_dir()`.
+Roadmap (API designed, lands in an upcoming release): `snapshot()` /
+`Sandbox.from_snapshot()`, `expose_port()`, `fs.upload_dir()`.
 
 ## Inference
 

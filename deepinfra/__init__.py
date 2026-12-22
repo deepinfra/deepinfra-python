@@ -21,7 +21,7 @@ from ._exceptions import (
     SandboxWaitError,
     TooManySandboxesError,
 )
-from ._sandbox_models import ExecResult, SandboxInfo, SandboxNetwork, SandboxPlan
+from ._sandbox_models import ExecEvent, ExecResult, SandboxInfo, SandboxNetwork, SandboxPlan
 from ._version import __version__
 from .clients import DeepInfraClient, RequestSpec
 from .models import (
@@ -41,6 +41,7 @@ __all__ = [
     "SandboxInfo",
     "SandboxNetwork",
     "SandboxPlan",
+    "ExecEvent",
     "ExecResult",
     # client
     "DeepInfraClient",

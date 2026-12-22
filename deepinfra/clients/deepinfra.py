@@ -166,6 +166,8 @@ class DeepInfraClient:
                 response.read()
                 raise exception_from_response(response)
             yield response
+        except httpx.TransportError as exc:
+            raise _map_transport_error(exc) from exc
         finally:
             response.close()
 
@@ -182,6 +184,8 @@ class DeepInfraClient:
                 await response.aread()
                 raise exception_from_response(response)
             yield response
+        except httpx.TransportError as exc:
+            raise _map_transport_error(exc) from exc
         finally:
             await response.aclose()
 

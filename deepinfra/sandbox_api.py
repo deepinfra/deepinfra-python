@@ -29,20 +29,27 @@ from __future__ import annotations
 
 import builtins
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import AsyncGenerator, Generator, Mapping, Sequence
 from typing import Any, Union
 from urllib.parse import quote
 
-from ._exceptions import NotFoundError, SandboxFailedError, SandboxTimeoutError
-from ._sandbox_models import ExecResult, SandboxInfo, SandboxNetwork, SandboxPlan
-from ._streaming import afold_exec_events, aiter_ndjson, fold_exec_events, iter_ndjson
+from ._exceptions import (
+    APIConnectionError,
+    APIStatusError,
+    DeepInfraError,
+    NotFoundError,
+    SandboxFailedError,
+    SandboxTimeoutError,
+)
+from ._sandbox_models import ExecEvent, ExecResult, SandboxInfo, SandboxNetwork, SandboxPlan
+from ._streaming import aiter_exec_events, fold_exec_events, iter_exec_events
 from ._utils import backoff_delays, parse_duration, tags_match
 from .clients.deepinfra import DeepInfraClient, RequestSpec, default_client
 
 _SANDBOXES = "/v1/sandboxes"
 _DEFAULT_WAIT_TIMEOUT = 300.0
-# The server gives a custom image's first pull up to 480 s.
-_IMAGE_WAIT_TIMEOUT = 600.0
+# The server fails a custom image that is still starting only after 600 to 660 s.
+_IMAGE_WAIT_TIMEOUT = 720.0
 _DEFAULT_EXEC_TIMEOUT = 60
 _EXEC_HTTP_GRACE = 30.0
 _NETWORK_WAIT_TIMEOUT = 60.0
@@ -136,7 +143,7 @@ class Sandbox:
         ``image`` boots a public container image instead of the default one.
         ``network`` limits what the sandbox can reach: "public" (the default),
         "allowlist" (only api.deepinfra.com, and DNS) or "blocked".
-        ``wait_timeout`` defaults to 300 s, or 600 s with an image, whose first
+        ``wait_timeout`` defaults to 300 s, or 720 s with an image, whose first
         pull can take minutes.
         """
         client = client or default_client()
@@ -251,7 +258,7 @@ class Sandbox:
         return self
 
     def wait_until_running(self, timeout: float | None = None) -> Sandbox:
-        """``timeout`` defaults to 300 s, or 600 s for a custom image."""
+        """``timeout`` defaults to 300 s, or 720 s for a custom image."""
         return self._wait_for_state(_RUNNING, timeout)
 
     def wait_until_stopped(self, timeout: float = _DEFAULT_WAIT_TIMEOUT) -> Sandbox:
@@ -353,14 +360,29 @@ class Sandbox:
 
     def exec(self, *command: str, timeout: Duration | None = None) -> ExecResult:
         """Run a command and return its aggregated stdout/stderr/returncode."""
-        with self._client.stream(self._exec_spec(command, timeout)) as response:
-            return fold_exec_events(iter_ndjson(response.iter_lines()))
+        return fold_exec_events(self.exec_stream(*command, timeout=timeout))
 
     async def aexec(
         self, *command: str, timeout: Duration | None = None
     ) -> ExecResult:
-        async with self._client.astream(self._exec_spec(command, timeout)) as response:
-            return await afold_exec_events(aiter_ndjson(response.aiter_lines()))
+        events = self.aexec_stream(*command, timeout=timeout)
+        return fold_exec_events([event async for event in events])
+
+    def exec_stream(
+        self, *command: str, timeout: Duration | None = None
+    ) -> Generator[ExecEvent, None, None]:
+        """Run a command and yield its output while it runs; the last event is its exit.
+
+        The command starts when iteration starts. Leaving the loop early stops the
+        reading, not the command, which runs until it exits or reaches its timeout.
+        """
+        return self._exec_events(self._exec_spec(command, timeout))
+
+    def aexec_stream(
+        self, *command: str, timeout: Duration | None = None
+    ) -> AsyncGenerator[ExecEvent, None]:
+        """Iterate it with ``async for``, without ``await``."""
+        return self._aexec_events(self._exec_spec(command, timeout))
 
     def run_python(self, code: str, *, timeout: Duration | None = None) -> ExecResult:
         """Run a Python snippet (python3 -c).
@@ -397,17 +419,33 @@ class Sandbox:
 
     # -- internals --
 
+    def _exec_events(self, spec: RequestSpec) -> Generator[ExecEvent, None, None]:
+        with self._client.stream(spec) as response:
+            yield from iter_exec_events(response.iter_lines())
+
+    async def _aexec_events(self, spec: RequestSpec) -> AsyncGenerator[ExecEvent, None]:
+        async with self._client.astream(spec) as response:
+            async for event in aiter_exec_events(response.aiter_lines()):
+                yield event
+
     def _wait_for_state(self, target: str, timeout: float | None) -> Sandbox:
         started = time.monotonic()
         for delay in backoff_delays():
-            self.refresh()
-            self._check_wait_state(target)
-            if self._reached(target):
-                return self
+            poll_error: Exception | None = None
+            try:
+                self.refresh()
+            except DeepInfraError as exc:
+                if not _is_transient(exc):
+                    raise
+                poll_error = exc
+            else:
+                self._check_wait_state(target)
+                if self._reached(target):
+                    return self
             # Set after a refresh: a handle that has not loaded yet has no image.
             limit = _wait_timeout(timeout, self.image)
             if time.monotonic() + delay > started + limit:
-                raise self._wait_timeout_error(target, limit)
+                raise self._wait_timeout_error(target, limit, poll_error)
             time.sleep(delay)
         raise AssertionError("unreachable")
 
@@ -416,13 +454,20 @@ class Sandbox:
 
         started = time.monotonic()
         for delay in backoff_delays():
-            await self.arefresh()
-            self._check_wait_state(target)
-            if self._reached(target):
-                return self
+            poll_error: Exception | None = None
+            try:
+                await self.arefresh()
+            except DeepInfraError as exc:
+                if not _is_transient(exc):
+                    raise
+                poll_error = exc
+            else:
+                self._check_wait_state(target)
+                if self._reached(target):
+                    return self
             limit = _wait_timeout(timeout, self.image)
             if time.monotonic() + delay > started + limit:
-                raise self._wait_timeout_error(target, limit)
+                raise self._wait_timeout_error(target, limit, poll_error)
             await asyncio.sleep(delay)
         raise AssertionError("unreachable")
 
@@ -465,11 +510,14 @@ class Sandbox:
                 fail_reason=self.fail_reason,
             )
 
-    def _wait_timeout_error(self, target: str, timeout: float) -> SandboxTimeoutError:
+    def _wait_timeout_error(
+        self, target: str, timeout: float, poll_error: Exception | None
+    ) -> SandboxTimeoutError:
+        last_poll = f"; the last status check failed: {poll_error}" if poll_error else ""
         pending = " with its network rule pending" if self._restriction_pending else ""
         return SandboxTimeoutError(
             f"Sandbox {self.id} still {self.state!r}{pending} (waiting for {target!r}) "
-            f"after {timeout:.0f}s (terminate it if unwanted)",
+            f"after {timeout:.0f}s (terminate it if unwanted){last_poll}",
             sandbox_id=self.id,
         )
 
@@ -584,6 +632,13 @@ def _wait_timeout(wait_timeout: float | None, image: str) -> float:
     if wait_timeout is not None:
         return wait_timeout
     return _IMAGE_WAIT_TIMEOUT if image else _DEFAULT_WAIT_TIMEOUT
+
+
+def _is_transient(error: Exception) -> bool:
+    """True for a failed poll that a later one may not repeat: 5xx, 429 or no response."""
+    if isinstance(error, APIStatusError):
+        return error.status_code >= 500 or error.status_code == 429
+    return isinstance(error, APIConnectionError)
 
 
 def _id_path(sandbox_id: str, *suffix: str) -> str:

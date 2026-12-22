@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Optional
+from typing import Literal, Optional
 
 import pydantic
 
@@ -50,6 +50,14 @@ class SandboxPlan(pydantic.BaseModel):
     price_per_hour: float
 
     model_config = pydantic.ConfigDict(extra="ignore")
+
+
+class ExecEvent(pydantic.BaseModel):
+    """A chunk of a running command's output, or its exit status (always the last event)."""
+
+    type: Literal["stdout", "stderr", "exit"]
+    data: str = ""
+    returncode: Optional[int] = None  # noqa: UP045
 
 
 class ExecResult(pydantic.BaseModel):
