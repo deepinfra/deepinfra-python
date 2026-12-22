@@ -2,7 +2,25 @@
 
 from __future__ import annotations
 
+from typing import Optional
+
 import pydantic
+
+
+class SandboxNetwork(pydantic.BaseModel):
+    """A sandbox's network rule: what it can reach, and whether that is in force yet."""
+
+    mode: str = "public"
+    allow: list[str] = pydantic.Field(default_factory=list)
+    # pydantic evaluates the annotation, and Python 3.9 has no `str | None`.
+    status: Optional[str] = None  # noqa: UP045
+
+    model_config = pydantic.ConfigDict(extra="ignore")
+
+    @property
+    def pending(self) -> bool:
+        """True while the sandbox runs and its node has not confirmed the rule."""
+        return self.status == "pending"
 
 
 class SandboxInfo(pydantic.BaseModel):
@@ -16,6 +34,8 @@ class SandboxInfo(pydantic.BaseModel):
     created_at: int = 0
     provider: str = ""
     fail_reason: str = ""
+    # None from a server older than network rules.
+    network: Optional[SandboxNetwork] = None  # noqa: UP045
 
     model_config = pydantic.ConfigDict(extra="ignore")
 

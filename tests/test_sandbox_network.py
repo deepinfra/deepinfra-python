@@ -1,0 +1,145 @@
+import json
+from types import SimpleNamespace
+
+import httpx
+import pytest
+import respx
+
+from deepinfra import (
+    ConflictError,
+    Sandbox,
+    SandboxInfo,
+    SandboxNetwork,
+    SandboxTimeoutError,
+    sandbox_api,
+)
+
+from .conftest import BASE_URL
+
+SB_ID = "sb_abc"
+SB_URL = f"{BASE_URL}/v1/sandboxes/{SB_ID}"
+API_HOSTS = ["api.deepinfra.com"]
+
+
+def _network(mode, status=None):
+    return {"mode": mode, "allow": API_HOSTS if mode == "allowlist" else [], "status": status}
+
+
+def _info(state="running", network=None):
+    info = {"sandbox_id": SB_ID, "state": state}
+    return info if network is None else {**info, "network": network}
+
+
+def _handle(client):
+    return Sandbox(SandboxInfo(sandbox_id=SB_ID, state="running"), client=client)
+
+
+def _body(route, call=-1):
+    return json.loads(route.calls[call].request.content)
+
+
+@respx.mock
+@pytest.mark.parametrize(
+    "rule, sent",
+    [
+        ("blocked", {"mode": "blocked", "allow": []}),
+        ("allowlist", {"mode": "allowlist", "allow": API_HOSTS}),
+        ({"mode": "allowlist", "allow": ["x.com"]}, {"mode": "allowlist", "allow": ["x.com"]}),
+        (SandboxNetwork(mode="allowlist"), {"mode": "allowlist", "allow": API_HOSTS}),
+        (
+            SandboxNetwork(mode="blocked", status="applied"),
+            {"mode": "blocked", "allow": []},
+        ),
+        # An empty list is not widened to the default one: the server refuses it.
+        ({"mode": "allowlist", "allow": []}, {"mode": "allowlist", "allow": []}),
+    ],
+)
+def test_create_sends_the_rule(client, rule, sent):
+    create = respx.post(f"{BASE_URL}/v1/sandboxes").respond(json={"sandbox_id": SB_ID})
+    respx.get(SB_URL).respond(json=_info(network={**sent, "status": "applied"}))
+    sb = Sandbox.create(network=rule, client=client)
+    assert _body(create)["network"] == sent
+    assert sb.network == SandboxNetwork(**sent, status="applied")
+
+
+@respx.mock
+def test_no_rule_sends_no_network_and_an_old_server_reports_none(client):
+    create = respx.post(f"{BASE_URL}/v1/sandboxes").respond(json={"sandbox_id": SB_ID})
+    respx.get(SB_URL).respond(json=_info())
+    sb = Sandbox.create(client=client)
+    assert "network" not in _body(create)
+    assert sb.network is None
+
+
+@respx.mock
+@pytest.mark.parametrize("mode, polls", [("blocked", 2), ("public", 1)])
+def test_create_waits_for_a_pending_rule_unless_public(client, mode, polls):
+    respx.post(f"{BASE_URL}/v1/sandboxes").respond(json={"sandbox_id": SB_ID})
+    get = respx.get(SB_URL)
+    get.side_effect = [
+        httpx.Response(200, json=_info(network=_network(mode, "pending"))),
+        httpx.Response(200, json=_info(network=_network(mode, "applied"))),
+    ]
+    Sandbox.create(network=mode, client=client)
+    assert get.call_count == polls
+
+
+@respx.mock
+def test_set_network_repeats_the_call_until_applied(client):
+    put = respx.put(f"{SB_URL}/network")
+    put.side_effect = [
+        httpx.Response(200, json=_network("allowlist", "pending")),
+        httpx.Response(200, json=_network("allowlist", "applied")),
+    ]
+    sb = _handle(client)
+    network = sb.set_network("allowlist")
+    assert put.call_count == 2
+    assert _body(put, 0) == _body(put, 1) == {"mode": "allowlist", "allow": API_HOSTS}
+    assert network.status == "applied"
+    assert sb.network == network
+
+
+@respx.mock
+def test_set_network_without_wait_returns_pending(client):
+    put = respx.put(f"{SB_URL}/network").respond(json=_network("blocked", "pending"))
+    assert _handle(client).set_network("blocked", wait=False).pending
+    assert put.call_count == 1
+
+
+@respx.mock
+def test_set_network_on_a_stopped_sandbox_does_not_wait(client):
+    put = respx.put(f"{SB_URL}/network").respond(json=_network("blocked"))
+    assert _handle(client).set_network("blocked").status is None
+    assert put.call_count == 1
+
+
+@respx.mock
+def test_set_network_times_out(client, monkeypatch):
+    respx.put(f"{SB_URL}/network").respond(json=_network("blocked", "pending"))
+    now = [0.0]
+    clock = SimpleNamespace(
+        monotonic=lambda: now[0], sleep=lambda s: now.__setitem__(0, now[0] + s)
+    )
+    monkeypatch.setattr(sandbox_api, "time", clock)
+    with pytest.raises(SandboxTimeoutError, match="still pending after 60s") as excinfo:
+        _handle(client).set_network("blocked")
+    assert excinfo.value.sandbox_id == SB_ID
+    assert 56 < now[0] <= 60
+
+
+@respx.mock
+def test_set_network_in_the_wrong_state_is_a_conflict(client):
+    respx.put(f"{SB_URL}/network").respond(409, json={"error": "Sandbox must be running"})
+    with pytest.raises(ConflictError):
+        _handle(client).set_network("blocked")
+
+
+@respx.mock
+async def test_aset_network_repeats_the_call_until_applied(client):
+    put = respx.put(f"{SB_URL}/network")
+    put.side_effect = [
+        httpx.Response(200, json=_network("blocked", "pending")),
+        httpx.Response(200, json=_network("blocked", "applied")),
+    ]
+    assert (await _handle(client).aset_network("blocked")).status == "applied"
+    assert put.call_count == 2

@@ -5,7 +5,7 @@
     for plan in Sandbox.catalog():
         print(plan.id, plan.vcpu, plan.ram_gb, plan.price_per_hour)
 
-    sb = Sandbox.create(plan="medium", timeout="10m")
+    sb = Sandbox.create(plan="small", timeout="10m")
     r = sb.exec("bash", "-c", "pip install pandas && python -c 'import pandas'")
     print(r.stdout, r.returncode)
     sb.fs.write("/workspace/in.csv", b"a,b\n1,2\n")
@@ -17,20 +17,24 @@ the only directory that survives stop/start -- everything else reverts to the
 sandbox's image. Pass image="python:3.12-slim" (any public image with /bin/sh)
 to boot from your own image instead of the default one.
 
-Every network method has an async twin prefixed with "a" (exec/aexec,
-create/acreate, ...).
+A sandbox reaches the public internet by default. Pass network="blocked" or
+network="allowlist" to create() to limit that, and change it later with
+sb.set_network().
+
+Every method that calls the API has an async twin prefixed with "a"
+(exec/aexec, create/acreate, ...).
 """
 
 from __future__ import annotations
 
 import builtins
 import time
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Any, Union
 from urllib.parse import quote
 
 from ._exceptions import NotFoundError, SandboxFailedError, SandboxTimeoutError
-from ._sandbox_models import ExecResult, SandboxInfo, SandboxPlan
+from ._sandbox_models import ExecResult, SandboxInfo, SandboxNetwork, SandboxPlan
 from ._streaming import afold_exec_events, aiter_ndjson, fold_exec_events, iter_ndjson
 from ._utils import backoff_delays, parse_duration, tags_match
 from .clients.deepinfra import DeepInfraClient, RequestSpec, default_client
@@ -41,12 +45,19 @@ _DEFAULT_WAIT_TIMEOUT = 300.0
 _IMAGE_WAIT_TIMEOUT = 600.0
 _DEFAULT_EXEC_TIMEOUT = 60
 _EXEC_HTTP_GRACE = 30.0
+_NETWORK_WAIT_TIMEOUT = 60.0
+# One call waits 10 s for the node, and up to about 30 s when the cluster is slow.
+_NETWORK_HTTP_TIMEOUT = 45.0
+# The one list the server takes for "allowlist" for now.
+_DEFAULT_ALLOW = ("api.deepinfra.com",)
 
 _RUNNING = "running"
 _STOPPED = "stopped"
 _TERMINAL_STATES = ("failed", "deleted")
 
 Duration = Union[int, float, str]
+# A mode, or a whole rule: {"mode": ..., "allow": [...]} or a SandboxNetwork.
+NetworkRule = Union[str, SandboxNetwork, Mapping[str, Any]]
 
 
 class Sandbox:
@@ -97,6 +108,11 @@ class Sandbox:
         """Why the sandbox failed; empty unless its state is "failed"."""
         return self._info.fail_reason
 
+    @property
+    def network(self) -> SandboxNetwork | None:
+        """The network rule; None from a server older than network rules."""
+        return self._info.network
+
     def __repr__(self) -> str:
         return f"Sandbox(id={self.id!r}, state={self.state!r}, plan={self.plan!r})"
 
@@ -110,6 +126,7 @@ class Sandbox:
         image: str = "",
         timeout: Duration | None = None,
         tags: Mapping[str, str] | None = None,
+        network: NetworkRule | None = None,
         wait: bool = True,
         wait_timeout: float | None = None,
         client: DeepInfraClient | None = None,
@@ -117,11 +134,13 @@ class Sandbox:
         """Create a sandbox; by default block until it is running.
 
         ``image`` boots a public container image instead of the default one.
+        ``network`` limits what the sandbox can reach: "public" (the default),
+        "allowlist" (only api.deepinfra.com, and DNS) or "blocked".
         ``wait_timeout`` defaults to 300 s, or 600 s with an image, whose first
         pull can take minutes.
         """
         client = client or default_client()
-        reply = client.request(cls._create_spec(plan, image, timeout, tags)).json()
+        reply = client.request(cls._create_spec(plan, image, timeout, tags, network)).json()
         sandbox = cls(SandboxInfo(sandbox_id=reply["sandbox_id"]), client=client)
         if wait:
             sandbox.wait_until_running(timeout=_wait_timeout(wait_timeout, image))
@@ -137,13 +156,14 @@ class Sandbox:
         image: str = "",
         timeout: Duration | None = None,
         tags: Mapping[str, str] | None = None,
+        network: NetworkRule | None = None,
         wait: bool = True,
         wait_timeout: float | None = None,
         client: DeepInfraClient | None = None,
     ) -> Sandbox:
         client = client or default_client()
         reply = (
-            await client.arequest(cls._create_spec(plan, image, timeout, tags))
+            await client.arequest(cls._create_spec(plan, image, timeout, tags, network))
         ).json()
         sandbox = cls(SandboxInfo(sandbox_id=reply["sandbox_id"]), client=client)
         if wait:
@@ -277,6 +297,52 @@ class Sandbox:
         if wait:
             await self.await_until_running(timeout=wait_timeout)
 
+    def set_network(
+        self,
+        rule: NetworkRule,
+        *,
+        allow: Sequence[str] | None = None,
+        wait: bool = True,
+        wait_timeout: float = _NETWORK_WAIT_TIMEOUT,
+    ) -> SandboxNetwork:
+        """Change what a running or stopped sandbox can reach.
+
+        ``rule`` is "public", "allowlist" or "blocked", or a whole rule such as
+        another sandbox's ``network``. By default block until the rule is in
+        force; with ``wait=False`` the returned rule may still be ``pending``.
+        """
+        spec = self._network_spec(rule, allow)
+        started = time.monotonic()
+        for delay in backoff_delays():
+            network = self._store_network(self._client.request(spec).json())
+            if not wait or not network.pending:
+                return network
+            if time.monotonic() + delay > started + wait_timeout:
+                raise self._network_timeout_error(wait_timeout)
+            time.sleep(delay)
+        raise AssertionError("unreachable")
+
+    async def aset_network(
+        self,
+        rule: NetworkRule,
+        *,
+        allow: Sequence[str] | None = None,
+        wait: bool = True,
+        wait_timeout: float = _NETWORK_WAIT_TIMEOUT,
+    ) -> SandboxNetwork:
+        import asyncio
+
+        spec = self._network_spec(rule, allow)
+        started = time.monotonic()
+        for delay in backoff_delays():
+            network = self._store_network((await self._client.arequest(spec)).json())
+            if not wait or not network.pending:
+                return network
+            if time.monotonic() + delay > started + wait_timeout:
+                raise self._network_timeout_error(wait_timeout)
+            await asyncio.sleep(delay)
+        raise AssertionError("unreachable")
+
     def terminate(self) -> None:
         self._client.request(_delete_spec(self.id))
 
@@ -336,7 +402,7 @@ class Sandbox:
         for delay in backoff_delays():
             self.refresh()
             self._check_wait_state(target)
-            if self.state == target:
+            if self._reached(target):
                 return self
             # Set after a refresh: a handle that has not loaded yet has no image.
             limit = _wait_timeout(timeout, self.image)
@@ -352,13 +418,43 @@ class Sandbox:
         for delay in backoff_delays():
             await self.arefresh()
             self._check_wait_state(target)
-            if self.state == target:
+            if self._reached(target):
                 return self
             limit = _wait_timeout(timeout, self.image)
             if time.monotonic() + delay > started + limit:
                 raise self._wait_timeout_error(target, limit)
             await asyncio.sleep(delay)
         raise AssertionError("unreachable")
+
+    def _reached(self, target: str) -> bool:
+        """A running sandbox refuses exec until a rule narrower than public is in force."""
+        if self.state != target:
+            return False
+        return target != _RUNNING or not self._restriction_pending
+
+    @property
+    def _restriction_pending(self) -> bool:
+        network = self.network
+        return network is not None and network.mode != "public" and network.pending
+
+    def _network_spec(self, rule: NetworkRule, allow: Sequence[str] | None) -> RequestSpec:
+        return RequestSpec(
+            "PUT",
+            _id_path(self.id, "network"),
+            json=_network_body(rule, allow),
+            timeout=_NETWORK_HTTP_TIMEOUT,
+        )
+
+    def _store_network(self, reply: Any) -> SandboxNetwork:
+        network = SandboxNetwork.model_validate(reply)
+        self._info.network = network
+        return network
+
+    def _network_timeout_error(self, timeout: float) -> SandboxTimeoutError:
+        return SandboxTimeoutError(
+            f"Network rule of sandbox {self.id} still pending after {timeout:.0f}s",
+            sandbox_id=self.id,
+        )
 
     def _check_wait_state(self, target: str) -> None:
         if self.state in _TERMINAL_STATES and self.state != target:
@@ -370,8 +466,9 @@ class Sandbox:
             )
 
     def _wait_timeout_error(self, target: str, timeout: float) -> SandboxTimeoutError:
+        pending = " with its network rule pending" if self._restriction_pending else ""
         return SandboxTimeoutError(
-            f"Sandbox {self.id} still {self.state!r} (waiting for {target!r}) "
+            f"Sandbox {self.id} still {self.state!r}{pending} (waiting for {target!r}) "
             f"after {timeout:.0f}s (terminate it if unwanted)",
             sandbox_id=self.id,
         )
@@ -398,6 +495,7 @@ class Sandbox:
         image: str,
         timeout: Duration | None,
         tags: Mapping[str, str] | None,
+        network: NetworkRule | None,
     ) -> RequestSpec:
         body: dict[str, Any] = {
             "plan": plan,
@@ -406,6 +504,8 @@ class Sandbox:
         }
         if image:
             body["image"] = image
+        if network is not None:
+            body["network"] = _network_body(network)
         return RequestSpec("POST", _SANDBOXES, json=body)
 
     @classmethod
@@ -461,6 +561,23 @@ class SandboxFS:
 
     def _content_path(self) -> str:
         return _id_path(self._sandbox.id, "fs", "content")
+
+
+def _network_body(rule: NetworkRule, allow: Sequence[str] | None = None) -> dict[str, Any]:
+    """The wire form of a rule; the server refuses a list its mode does not take."""
+    given: Sequence[str] | None
+    if isinstance(rule, SandboxNetwork):
+        mode = rule.mode
+        given = rule.allow if "allow" in rule.model_fields_set else None
+    elif isinstance(rule, str):
+        mode, given = rule, None
+    else:
+        mode, given = rule["mode"], rule.get("allow")
+    if allow is not None:
+        given = allow
+    if given is None:
+        given = _DEFAULT_ALLOW if mode == "allowlist" else ()
+    return {"mode": mode, "allow": list(given)}
 
 
 def _wait_timeout(wait_timeout: float | None, image: str) -> float:

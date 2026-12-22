@@ -94,8 +94,9 @@ class ContentTooLargeError(APIStatusError):
 class RateLimitError(APIStatusError):
     """The API returned 429: a rate or resource limit was exceeded.
 
-    For the sandbox API this is the per-account active-sandbox cap;
-    ``TooManySandboxesError`` is kept as an alias for that reading.
+    For the sandbox API this is one of the per-account caps: on active sandboxes,
+    or on all of them with stopped ones included. ``TooManySandboxesError`` is
+    kept as an alias for that reading.
     """
 
 

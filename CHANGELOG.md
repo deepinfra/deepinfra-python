@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.5.0 (unreleased)
+
+- New: `Sandbox.create()` / `acreate()` take `network`: `"public"` (the
+  default), `"allowlist"` (only `api.deepinfra.com`, and DNS) or `"blocked"`.
+  `create()` and `start()` wait until such a rule is in force.
+- New: `Sandbox.set_network()` / `aset_network()` change the rule of a running
+  or stopped sandbox, and wait until it is in force.
+- New: `Sandbox.network` and `SandboxInfo.network` report the rule as the new
+  `SandboxNetwork` model; `None` from a server older than network rules.
+- Docs: `RateLimitError` covers both per-account caps, on active sandboxes and
+  on all of them with stopped ones included. The examples use the default plan,
+  `small`.
+
 ## 0.4.0 (2026-12-02)
 
 - New: `Sandbox.create()` / `acreate()` take `image` again, now that the
