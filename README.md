@@ -158,7 +158,8 @@ Errors are typed: `AuthenticationError` (401), `NotFoundError` (404),
 `ConflictError` (409, e.g. exec on a stopped sandbox), `RateLimitError`
 (429; for sandboxes that's one of the per-account caps, on active sandboxes or
 on all of them with stopped ones included — `TooManySandboxesError` is an
-alias), `CapacityError` (503), plus SDK-side `SandboxTimeoutError` /
+alias; `fs` calls raise it when there are too many file transfers at once, after
+retrying for up to a minute, so try again later), `CapacityError` (503), plus SDK-side `SandboxTimeoutError` /
 `SandboxFailedError` / `CommandFailedError`. If `Sandbox.create(wait=True)`
 fails while waiting, the raised error carries `.sandbox_id` so you can
 inspect or terminate the sandbox it created; `SandboxFailedError` also

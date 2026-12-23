@@ -56,6 +56,8 @@ _EXEC_HTTP_GRACE = 30.0
 _NETWORK_WAIT_TIMEOUT = 60.0
 # One call waits 10 s for the node, and up to about 30 s when the cluster is slow.
 _NETWORK_HTTP_TIMEOUT = 45.0
+# How long an fs call waits for room while the server has too many transfers.
+_FS_BUSY_TIMEOUT = 60.0
 # The one list the server takes for "allowlist" for now.
 _DEFAULT_ALLOW = ("api.deepinfra.com",)
 
@@ -614,7 +616,11 @@ class Sandbox:
 
 
 class SandboxFS:
-    """File transfer to/from a sandbox (absolute paths inside the guest)."""
+    """File transfer to/from a sandbox (absolute paths inside the guest).
+
+    While the server has too many file transfers at once (429), a call is
+    repeated for up to a minute before it raises RateLimitError.
+    """
 
     def __init__(self, sandbox: Sandbox) -> None:
         self._sandbox = sandbox
@@ -644,10 +650,13 @@ class SandboxFS:
             params={"path": path},
             content=data,
             headers={"Content-Type": "application/octet-stream"},
+            busy_timeout=_FS_BUSY_TIMEOUT,
         )
 
     def _read_spec(self, path: str) -> RequestSpec:
-        return RequestSpec("GET", self._content_path(), params={"path": path})
+        return RequestSpec(
+            "GET", self._content_path(), params={"path": path}, busy_timeout=_FS_BUSY_TIMEOUT
+        )
 
     def _content_path(self) -> str:
         return _id_path(self._sandbox.id, "fs", "content")

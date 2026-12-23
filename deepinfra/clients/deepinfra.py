@@ -23,6 +23,7 @@ from deepinfra._exceptions import (
     APITimeoutError,
     AuthenticationError,
     MaxRetriesExceededError,
+    RateLimitError,
     exception_from_response,
 )
 from deepinfra._utils import backoff_delays
@@ -46,6 +47,7 @@ class RequestSpec:
     path is relative to the client base URL, or a full absolute URL
     (the legacy inference wrappers pass absolute endpoint URLs).
     retry_connect: retry on transport errors (and, for GETs, 502/503/504).
+    busy_timeout: how long to repeat a call that a 429 refuses, in seconds.
     """
 
     method: str
@@ -57,6 +59,7 @@ class RequestSpec:
     files: Mapping[str, Any] | None = None
     headers: Mapping[str, str] | None = None
     retry_connect: bool = False
+    busy_timeout: float = 0.0
     timeout: float | None = None
 
 
@@ -112,6 +115,30 @@ class DeepInfraClient:
     # -- request execution --
 
     def request(self, spec: RequestSpec) -> httpx.Response:
+        give_up = time.monotonic() + spec.busy_timeout
+        for delay in _busy_delays():
+            try:
+                return self._request(spec)
+            except RateLimitError:
+                if not self.max_retries or time.monotonic() + delay > give_up:
+                    raise
+            time.sleep(delay)
+        raise AssertionError("unreachable")
+
+    async def arequest(self, spec: RequestSpec) -> httpx.Response:
+        import asyncio
+
+        give_up = time.monotonic() + spec.busy_timeout
+        for delay in _busy_delays():
+            try:
+                return await self._arequest(spec)
+            except RateLimitError:
+                if not self.max_retries or time.monotonic() + delay > give_up:
+                    raise
+            await asyncio.sleep(delay)
+        raise AssertionError("unreachable")
+
+    def _request(self, spec: RequestSpec) -> httpx.Response:
         delays = backoff_delays()
         for attempt in range(self.max_retries + 1):
             try:
@@ -129,7 +156,7 @@ class DeepInfraClient:
             raise self._final_error(spec, error, attempt)
         raise AssertionError("unreachable")
 
-    async def arequest(self, spec: RequestSpec) -> httpx.Response:
+    async def _arequest(self, spec: RequestSpec) -> httpx.Response:
         import asyncio
 
         delays = backoff_delays()
@@ -264,6 +291,11 @@ class DeepInfraClient:
                         timeout=self.timeout, limits=_default_limits()
                     )
         return self._async_client
+
+
+def _busy_delays() -> Iterator[float]:
+    # Wide jitter: calls that were refused together must not come back together.
+    return backoff_delays(maximum=10.0, jitter=0.5)
 
 
 def _map_transport_error(exc: httpx.TransportError) -> APIConnectionError:

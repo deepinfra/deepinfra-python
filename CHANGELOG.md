@@ -14,6 +14,9 @@
   output while it runs, as the new `ExecEvent` model; the last event carries the
   exit code. Leaving the loop early does not stop the command, but the sandbox
   no longer counts it as activity, so the idle timeout can stop it.
+- New: `fs` calls repeat for up to a minute when the server refuses them because
+  of too many file transfers at once (429), then raise `RateLimitError`. A client
+  with `max_retries=0` does not repeat them.
 - Changed: with a custom image, `create()`, `start()` and `wait_until_running()`
   wait up to 720 s by default instead of 600 s, so that the server's reason for
   an image that does not start arrives first.
