@@ -6,19 +6,22 @@
   default), `"allowlist"` (only `api.deepinfra.com`, and DNS) or `"blocked"`.
   `create()` and `start()` wait until such a rule is in force.
 - New: `Sandbox.set_network()` / `aset_network()` change the rule of a running
-  or stopped sandbox, and wait until it is in force.
+  or stopped sandbox, and wait until it is in force. They raise `SandboxError`
+  if another call changes the rule meanwhile.
 - New: `Sandbox.network` and `SandboxInfo.network` report the rule as the new
   `SandboxNetwork` model; `None` from a server older than network rules.
 - New: `Sandbox.exec_stream()` / `aexec_stream()` run a command and yield its
   output while it runs, as the new `ExecEvent` model; the last event carries the
-  exit code.
+  exit code. Leaving the loop early does not stop the command, but the sandbox
+  no longer counts it as activity, so the idle timeout can stop it.
 - Changed: with a custom image, `create()`, `start()` and `wait_until_running()`
   wait up to 720 s by default instead of 600 s, so that the server's reason for
   an image that does not start arrives first.
 - Fixed: a failed status check (5xx, 429 or no response) no longer ends a wait
   for a sandbox. If the wait times out, the error names the last failure.
-- Fixed: a connection lost while a command runs raises `APIConnectionError` or
-  `APITimeoutError`, not an `httpx` exception.
+- Fixed: a connection lost before a command's exit code arrives raises
+  `APIConnectionError` or `APITimeoutError`, not an `httpx` exception. One lost
+  after it is ignored.
 - Docs: `RateLimitError` covers both per-account caps, on active sandboxes and
   on all of them with stopped ones included. The examples use the default plan,
   `small`.

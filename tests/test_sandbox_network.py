@@ -7,7 +7,9 @@ import respx
 
 from deepinfra import (
     ConflictError,
+    InternalServerError,
     Sandbox,
+    SandboxError,
     SandboxInfo,
     SandboxNetwork,
     SandboxTimeoutError,
@@ -86,6 +88,7 @@ def test_create_waits_for_a_pending_rule_unless_public(client, mode, polls):
 
 @respx.mock
 def test_set_network_repeats_the_call_until_applied(client):
+    respx.get(SB_URL).respond(json=_info(network=_network("allowlist", "pending")))
     put = respx.put(f"{SB_URL}/network")
     put.side_effect = [
         httpx.Response(200, json=_network("allowlist", "pending")),
@@ -116,15 +119,55 @@ def test_set_network_on_a_stopped_sandbox_does_not_wait(client):
 @respx.mock
 def test_set_network_times_out(client, monkeypatch):
     respx.put(f"{SB_URL}/network").respond(json=_network("blocked", "pending"))
+    respx.get(SB_URL).respond(500, json={"error": "db down"})
     now = [0.0]
     clock = SimpleNamespace(
         monotonic=lambda: now[0], sleep=lambda s: now.__setitem__(0, now[0] + s)
     )
     monkeypatch.setattr(sandbox_api, "time", clock)
-    with pytest.raises(SandboxTimeoutError, match="still pending after 60s") as excinfo:
+    with pytest.raises(SandboxTimeoutError, match="after 60s; the last .* 500: db down") as excinfo:
         _handle(client).set_network("blocked")
     assert excinfo.value.sandbox_id == SB_ID
     assert 56 < now[0] <= 60
+
+
+@respx.mock
+def test_set_network_does_not_overwrite_a_newer_rule(client):
+    put = respx.put(f"{SB_URL}/network").respond(json=_network("blocked", "pending"))
+    respx.get(SB_URL).respond(json=_info(network=_network("public", "applied")))
+    sb = _handle(client)
+    with pytest.raises(SandboxError, match=f"{SB_ID} was changed to 'public' by another call"):
+        sb.set_network("blocked")
+    assert put.call_count == 1
+    assert sb.network.mode == "public"
+    with pytest.raises(SandboxError, match="changed to 'blocked'"):
+        sb.set_network("allowlist", wait=False)
+
+
+@respx.mock
+async def test_aset_network_does_not_overwrite_a_newer_rule(client):
+    put = respx.put(f"{SB_URL}/network").respond(json=_network("blocked", "pending"))
+    respx.get(SB_URL).respond(json=_info(network=_network("public", "applied")))
+    with pytest.raises(SandboxError, match="changed to 'public'"):
+        await _handle(client).aset_network("blocked")
+    assert put.call_count == 1
+
+
+@respx.mock
+def test_set_network_survives_failures_after_the_first_call(client):
+    pending = httpx.Response(200, json=_info(network=_network("blocked", "pending")))
+    applied = httpx.Response(200, json=_info(network=_network("blocked", "applied")))
+    put = respx.put(f"{SB_URL}/network")
+    put.side_effect = [
+        httpx.Response(200, json=_network("blocked", "pending")),
+        httpx.ReadError(""),
+        httpx.Response(500),
+    ]
+    respx.get(SB_URL).side_effect = [httpx.Response(429), pending, applied]
+    assert _handle(client).set_network("blocked").status == "applied"
+    assert put.call_count == 2
+    with pytest.raises(InternalServerError):  # the first call of another wait
+        _handle(client).set_network("blocked")
 
 
 @respx.mock
@@ -136,6 +179,7 @@ def test_set_network_in_the_wrong_state_is_a_conflict(client):
 
 @respx.mock
 async def test_aset_network_repeats_the_call_until_applied(client):
+    respx.get(SB_URL).respond(json=_info(network=_network("blocked", "pending")))
     put = respx.put(f"{SB_URL}/network")
     put.side_effect = [
         httpx.Response(200, json=_network("blocked", "pending")),

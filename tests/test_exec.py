@@ -109,7 +109,7 @@ def test_fold_handles_split_reads():
     # Lines arriving fragmented across reads are reassembled by iter_lines;
     # fold only sees whole lines. Simulate the folded path directly.
     lines = ['{"stdout": "a"}', "", '{"stdout": "b"}', '{"returncode": 1}']
-    result = fold_exec_events(iter_exec_events(lines))
+    result = fold_exec_events(iter_exec_events(iter(lines)))
     assert result.stdout == "ab"
     assert result.returncode == 1
 
@@ -187,13 +187,15 @@ EVENTS = [
 
 @respx.mock
 def test_exec_stream_yields_while_the_command_runs(client):
-    body = _Body({"stdout": "a"}, {}, {"stderr": "b"}, {"returncode": 3})
+    body = _Body({"stdout": "a"}, {}, {"stderr": "b"}, {"returncode": 3}, {})
     route = _mock_exec(body)
     events = _sandbox(client).exec_stream("make", timeout="2m")
     assert not route.called  # the command starts with the iteration
     assert next(events) == EVENTS[0]
     assert body.sent == 1
-    assert list(events) == EVENTS[1:]
+    assert [next(events), next(events)] == EVENTS[1:]
+    assert body.sent == 4  # the exit does not wait for the end of the stream
+    assert list(events) == []
     sent = json.loads(route.calls.last.request.content)
     assert sent == {"command": ["make"], "timeout_seconds": 120}
 
@@ -233,3 +235,15 @@ def test_exec_stream_errors_are_typed(client):
         assert next(events) == EVENTS[0]
         with pytest.raises(error):
             next(events)
+
+
+@respx.mock
+async def test_a_connection_lost_after_the_return_code_is_ignored(client):
+    def mock():
+        _mock_exec(_Body({"stdout": "a"}, {"stderr": "b"}, {"returncode": 3}, httpx.ReadError("")))
+        return _sandbox(client)
+
+    assert list(mock().exec_stream("make")) == EVENTS
+    assert [e async for e in mock().aexec_stream("make")] == EVENTS
+    assert mock().exec("make").returncode == 3
+    assert (await mock().aexec("make")).returncode == 3

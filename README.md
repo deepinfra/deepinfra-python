@@ -82,7 +82,8 @@ sb.set_network("public")                   # works on a running or a stopped san
 raises `SandboxTimeoutError`. With `wait=False` it returns after one call, and
 the rule may still be `pending`: until it is `applied`, the earlier rule may
 still hold, and unless the new rule is `public`, `exec` and `fs` calls raise
-`ConflictError` (409). Call `set_network()` again to wait for it. A sandbox with a
+`ConflictError` (409). Call `set_network()` again to wait for it. If another call
+changes the rule meanwhile, `set_network()` raises `SandboxError`. A sandbox with a
 rule other than `public` takes longer to create.
 
 `allowlist` limits where a sandbox connects, not what leaves it. Keep API keys
@@ -102,7 +103,9 @@ for event in sb.exec_stream("bash", "-c", "for i in 1 2 3; do echo step $i; slee
 ```
 
 Leaving the loop early does not stop the command: it runs in the sandbox until
-it exits or reaches its `timeout` (60 s by default).
+it exits or reaches its `timeout` (60 s by default). But the sandbox no longer
+counts it as activity, so the sandbox's idle `timeout` (the one of `create()`)
+can stop it: keep that one longer than the command.
 
 ### Docker
 
