@@ -11,10 +11,15 @@ from __future__ import annotations
 
 import json
 from collections.abc import AsyncIterator, Iterable, Iterator
-from typing import Any
+from contextlib import suppress
+from typing import Any, cast
+
+import httpx
 
 from ._exceptions import SandboxExecError
-from ._sandbox_models import ExecResult
+from ._sandbox_models import ExecEvent, ExecResult
+
+_NO_RETURN_CODE = "Exec stream ended without a return code"
 
 
 def _parse_event(line: str) -> dict[str, Any] | None:
@@ -42,43 +47,48 @@ async def aiter_ndjson(lines: AsyncIterator[str]) -> AsyncIterator[dict[str, Any
             yield event
 
 
-class _ExecFolder:
-    """Accumulate exec-stream events into an ExecResult."""
+def _output_events(event: dict[str, Any]) -> Iterator[ExecEvent]:
+    """Type one raw exec-stream line; an error line raises."""
+    if "error" in event:
+        raise SandboxExecError(str(event["error"]))
+    if "stdout" in event:
+        yield ExecEvent(type="stdout", data=event["stdout"])
+    if "stderr" in event:
+        yield ExecEvent(type="stderr", data=event["stderr"])
+    if "returncode" in event:
+        yield ExecEvent(type="exit", returncode=int(event["returncode"]))
 
-    def __init__(self) -> None:
-        self._stdout: list[str] = []
-        self._stderr: list[str] = []
-        self._returncode: int | None = None
 
-    def feed(self, event: dict[str, Any]) -> None:
-        if "error" in event:
-            raise SandboxExecError(str(event["error"]))
-        if "stdout" in event:
-            self._stdout.append(event["stdout"])
-        if "stderr" in event:
-            self._stderr.append(event["stderr"])
+def iter_exec_events(lines: Iterator[str]) -> Iterator[ExecEvent]:
+    for event in iter_ndjson(lines):
+        yield from _output_events(event)
         if "returncode" in event:
-            self._returncode = int(event["returncode"])
-
-    def result(self) -> ExecResult:
-        if self._returncode is None:
-            raise SandboxExecError("Exec stream ended without a return code")
-        return ExecResult(
-            stdout="".join(self._stdout),
-            stderr="".join(self._stderr),
-            returncode=self._returncode,
-        )
+            # Read to the end, so that the connection can be used again; the
+            # command has finished, and a connection lost by now does not matter.
+            with suppress(httpx.TransportError):
+                for _ in lines:
+                    pass
+            return
+    raise SandboxExecError(_NO_RETURN_CODE)
 
 
-def fold_exec_events(events: Iterable[dict[str, Any]]) -> ExecResult:
-    folder = _ExecFolder()
-    for event in events:
-        folder.feed(event)
-    return folder.result()
+async def aiter_exec_events(lines: AsyncIterator[str]) -> AsyncIterator[ExecEvent]:
+    async for event in aiter_ndjson(lines):
+        for exec_event in _output_events(event):
+            yield exec_event
+        if "returncode" in event:
+            with suppress(httpx.TransportError):
+                async for _ in lines:
+                    pass
+            return
+    raise SandboxExecError(_NO_RETURN_CODE)
 
 
-async def afold_exec_events(events: AsyncIterator[dict[str, Any]]) -> ExecResult:
-    folder = _ExecFolder()
-    async for event in events:
-        folder.feed(event)
-    return folder.result()
+def fold_exec_events(events: Iterable[ExecEvent]) -> ExecResult:
+    """Accumulate exec events, the last of which is the exit, into an ExecResult."""
+    *output, end = events
+    return ExecResult(
+        stdout="".join(e.data for e in output if e.type == "stdout"),
+        stderr="".join(e.data for e in output if e.type == "stderr"),
+        returncode=cast(int, end.returncode),
+    )

@@ -81,7 +81,7 @@ def test_from_id_empty_raises(client):
 
 
 @respx.mock
-@pytest.mark.parametrize("image, wait_timeout", [("", 300.0), ("python:3.12-slim", 600.0)])
+@pytest.mark.parametrize("image, wait_timeout", [("", 300.0), ("python:3.12-slim", 720.0)])
 def test_create_sends_an_image_only_when_given_and_waits_longer_for_one(
     client, monkeypatch, image, wait_timeout
 ):
@@ -111,7 +111,7 @@ def test_create_failed_state_raises_with_the_reason(client):
 
 
 @respx.mock
-@pytest.mark.parametrize("image, waited", [("", 300), ("python@sha256:ab", 600)])
+@pytest.mark.parametrize("image, waited", [("", 300), ("python@sha256:ab", 720)])
 def test_wait_until_running_waits_longer_for_an_image_by_default(
     client, monkeypatch, image, waited
 ):
@@ -136,6 +136,37 @@ def test_wait_timeout_mentions_id(client, monkeypatch):
     with pytest.raises(SandboxTimeoutError, match=SB_ID) as excinfo:
         Sandbox.create(wait_timeout=0.5, client=client)
     assert excinfo.value.sandbox_id == SB_ID
+
+
+@respx.mock
+@pytest.mark.parametrize("failure", [httpx.Response(500), httpx.Response(429), httpx.ReadError("")])
+def test_wait_survives_a_failed_poll(client, failure):
+    respx.post(f"{BASE_URL}/v1/sandboxes/{SB_ID}/stop").respond(json={})
+    get = respx.get(f"{BASE_URL}/v1/sandboxes/{SB_ID}")
+    get.side_effect = [failure] * 3 + [httpx.Response(200, json=_info("stopped"))]
+    Sandbox(SandboxInfo(sandbox_id=SB_ID, state="running"), client=client).stop()
+    assert get.call_count == 4
+
+
+@respx.mock
+async def test_await_does_not_return_on_a_stale_state(client):
+    get = respx.get(f"{BASE_URL}/v1/sandboxes/{SB_ID}")
+    get.side_effect = [httpx.Response(500), httpx.Response(200, json=_info("failed"))]
+    sb = Sandbox(SandboxInfo(sandbox_id=SB_ID, state="running"), client=client)
+    with pytest.raises(SandboxFailedError):
+        await sb.await_until_running()
+
+
+@respx.mock
+def test_wait_timeout_names_the_failed_poll_and_other_errors_raise_at_once(client):
+    get = respx.get(f"{BASE_URL}/v1/sandboxes/{SB_ID}").respond(500, json={"error": "db down"})
+    sb = Sandbox(SandboxInfo(sandbox_id=SB_ID, state="creating"), client=client)
+    with pytest.raises(SandboxTimeoutError, match="last status check failed: 500: db down"):
+        sb.wait_until_running(timeout=0.1)
+    get.respond(404, json={"error": "Sandbox not found"})
+    with pytest.raises(NotFoundError):
+        sb.wait_until_running()
+    assert get.call_count == 2
 
 
 @respx.mock

@@ -26,9 +26,9 @@ out, and tear it down — in a few lines:
 ```python
 from deepinfra import Sandbox
 
-sb = Sandbox.create(plan="medium", timeout="10m")     # blocks until running
+sb = Sandbox.create(plan="small", timeout="10m")      # blocks until running
 
-r = sb.exec("bash", "-c", "pip install pandas && python -c 'import pandas; print(pandas.__version__)'")
+r = sb.exec("bash", "-c", "pip install --break-system-packages pandas && python3 -c 'import pandas; print(pandas.__version__)'")
 print(r.stdout, r.stderr, r.returncode)
 
 out = sb.run_python("print(21 * 2)").check()          # .check() raises on non-zero exit
@@ -62,14 +62,72 @@ The image comes from Docker Hub, `ghcr.io`, `quay.io`, `gcr.io`,
 It is pinned to its linux/amd64 digest at create, so `start()` later runs the
 same image. Commands run as root, and the image's `ENTRYPOINT` and `CMD` are
 not run. A first pull can take minutes, so with an image `create()` waits up
-to 600 s by default. An image that cannot start leaves the sandbox `failed`,
+to 720 s by default. An image that cannot start leaves the sandbox `failed`,
 and `SandboxFailedError.fail_reason` (or `sb.fail_reason`) says why.
 
-Every network method has an async twin prefixed with `a`:
+### Network rules
+
+A sandbox can reach the public internet by default. A network rule limits that:
+
+```python
+sb = Sandbox.create(network="blocked")     # reaches nothing
+sb = Sandbox.create(network="allowlist")   # reaches only api.deepinfra.com, and DNS
+print(sb.network)                          # mode='allowlist' allow=['api.deepinfra.com'] status='applied'
+
+sb.set_network("public")                   # works on a running or a stopped sandbox
+```
+
+`create()` returns once the rule is in force. On a running sandbox
+`set_network()` waits for that too, for about 60 seconds (`wait_timeout=`), then
+raises `SandboxTimeoutError`. With `wait=False` it returns after one call, and
+the rule may still be `pending`: until it is `applied`, the earlier rule may
+still hold, and unless the new rule is `public`, `exec` and `fs` calls raise
+`ConflictError` (409). Call `set_network()` again to wait for it. If another call
+changes the rule meanwhile, `set_network()` raises `SandboxError`; if the sandbox
+fails or is deleted meanwhile, `SandboxFailedError`. A sandbox with a rule other
+than `public` takes longer to create.
+
+`allowlist` limits where a sandbox connects, not what leaves it. Keep unrestricted
+keys and keys with the `compute:sandbox` scope out of it: such a key can change
+the rule, or create a sandbox without one.
+
+### Live output
+
+`exec()` returns when the command ends. `exec_stream()` yields the output while
+the command runs; the last event carries the exit code:
+
+```python
+for event in sb.exec_stream("bash", "-c", "for i in 1 2 3; do echo step $i; sleep 1; done"):
+    if event.type == "exit":
+        print("exit code", event.returncode)
+    else:   # "stdout" or "stderr"
+        print(event.data, end="", flush=True)
+```
+
+Leaving the loop early does not stop the command: it runs in the sandbox until
+it exits or reaches its `timeout` (60 s by default). But the sandbox no longer
+counts it as activity, so the sandbox's idle `timeout` (the one of `create()`)
+can stop it: keep that one longer than the command.
+
+### Docker
+
+`docker` and `docker compose` work in the default image, through `exec()`:
+
+```python
+print(sb.exec("docker", "run", "--rm", "hello-world", timeout="5m").stdout)
+```
+
+See the [docs](https://docs.deepinfra.com/sandboxes/overview#docker).
+
+### Async, patterns and errors
+
+Every method that calls the API has an async twin prefixed with `a`:
 
 ```python
 sb = await Sandbox.acreate(plan="small")
 r = await sb.aexec("uname", "-a")
+async for event in sb.aexec_stream("uname", "-a"):   # no await here
+    print(event.type, event.data)
 await sb.aterminate()
 ```
 
@@ -102,16 +160,18 @@ sb.exec("python3", "/workspace/script.py", timeout="30m")
 
 Errors are typed: `AuthenticationError` (401), `NotFoundError` (404),
 `ConflictError` (409, e.g. exec on a stopped sandbox), `RateLimitError`
-(429; for sandboxes that's the per-account cap — `TooManySandboxesError` is
-an alias), `CapacityError` (503), plus SDK-side `SandboxTimeoutError` /
+(429; for sandboxes that's one of the per-account caps, on active sandboxes or
+on all of them with stopped ones included — `TooManySandboxesError` is an
+alias; `fs` calls raise it when there are too many file transfers at once, after
+retrying for up to a minute from the first refusal, so try again later),
+`CapacityError` (503), plus SDK-side `SandboxTimeoutError` /
 `SandboxFailedError` / `CommandFailedError`. If `Sandbox.create(wait=True)`
 fails while waiting, the raised error carries `.sandbox_id` so you can
 inspect or terminate the sandbox it created; `SandboxFailedError` also
 carries the server's `.fail_reason`.
 
-Roadmap (API designed, lands in an upcoming release): `exec_stream` (live
-output), `snapshot()` / `Sandbox.from_snapshot()`, `expose_port()`,
-`fs.upload_dir()`.
+Roadmap (API designed, lands in an upcoming release): `snapshot()` /
+`Sandbox.from_snapshot()`, `expose_port()`, `fs.upload_dir()`.
 
 ## Inference
 

@@ -5,8 +5,9 @@
     for plan in Sandbox.catalog():
         print(plan.id, plan.vcpu, plan.ram_gb, plan.price_per_hour)
 
-    sb = Sandbox.create(plan="medium", timeout="10m")
-    r = sb.exec("bash", "-c", "pip install pandas && python -c 'import pandas'")
+    sb = Sandbox.create(plan="small", timeout="10m")
+    r = sb.exec("bash", "-c", "pip install --break-system-packages pandas"
+                " && python3 -c 'import pandas'")
     print(r.stdout, r.returncode)
     sb.fs.write("/workspace/in.csv", b"a,b\n1,2\n")
     data = sb.fs.read("/workspace/in.csv")
@@ -17,36 +18,57 @@ the only directory that survives stop/start -- everything else reverts to the
 sandbox's image. Pass image="python:3.12-slim" (any public image with /bin/sh)
 to boot from your own image instead of the default one.
 
-Every network method has an async twin prefixed with "a" (exec/aexec,
-create/acreate, ...).
+A sandbox reaches the public internet by default. Pass network="blocked" or
+network="allowlist" to create() to limit that, and change it later with
+sb.set_network().
+
+Every method that calls the API has an async twin prefixed with "a"
+(exec/aexec, create/acreate, ...).
 """
 
 from __future__ import annotations
 
 import builtins
 import time
-from collections.abc import Mapping
+from collections.abc import AsyncGenerator, Generator, Mapping, Sequence
 from typing import Any, Union
 from urllib.parse import quote
 
-from ._exceptions import NotFoundError, SandboxFailedError, SandboxTimeoutError
-from ._sandbox_models import ExecResult, SandboxInfo, SandboxPlan
-from ._streaming import afold_exec_events, aiter_ndjson, fold_exec_events, iter_ndjson
+from ._exceptions import (
+    APIConnectionError,
+    APIStatusError,
+    DeepInfraError,
+    NotFoundError,
+    SandboxError,
+    SandboxFailedError,
+    SandboxTimeoutError,
+)
+from ._sandbox_models import ExecEvent, ExecResult, SandboxInfo, SandboxNetwork, SandboxPlan
+from ._streaming import aiter_exec_events, fold_exec_events, iter_exec_events
 from ._utils import backoff_delays, parse_duration, tags_match
 from .clients.deepinfra import DeepInfraClient, RequestSpec, default_client
 
 _SANDBOXES = "/v1/sandboxes"
 _DEFAULT_WAIT_TIMEOUT = 300.0
-# The server gives a custom image's first pull up to 480 s.
-_IMAGE_WAIT_TIMEOUT = 600.0
+# The server fails a custom image that is still starting only after 600 to 660 s.
+_IMAGE_WAIT_TIMEOUT = 720.0
 _DEFAULT_EXEC_TIMEOUT = 60
 _EXEC_HTTP_GRACE = 30.0
+_NETWORK_WAIT_TIMEOUT = 60.0
+# One call waits 10 s for the node, and up to about 30 s when the cluster is slow.
+_NETWORK_HTTP_TIMEOUT = 45.0
+# How long an fs call that a 429 refuses is repeated, from the first refusal.
+_FS_BUSY_TIMEOUT = 60.0
+# The one list the server takes for "allowlist" for now.
+_DEFAULT_ALLOW = ("api.deepinfra.com",)
 
 _RUNNING = "running"
 _STOPPED = "stopped"
 _TERMINAL_STATES = ("failed", "deleted")
 
 Duration = Union[int, float, str]
+# A mode, or a whole rule: {"mode": ..., "allow": [...]} or a SandboxNetwork.
+NetworkRule = Union[str, SandboxNetwork, Mapping[str, Any]]
 
 
 class Sandbox:
@@ -97,6 +119,11 @@ class Sandbox:
         """Why the sandbox failed; empty unless its state is "failed"."""
         return self._info.fail_reason
 
+    @property
+    def network(self) -> SandboxNetwork | None:
+        """The network rule; None from a server older than network rules."""
+        return self._info.network
+
     def __repr__(self) -> str:
         return f"Sandbox(id={self.id!r}, state={self.state!r}, plan={self.plan!r})"
 
@@ -110,6 +137,7 @@ class Sandbox:
         image: str = "",
         timeout: Duration | None = None,
         tags: Mapping[str, str] | None = None,
+        network: NetworkRule | None = None,
         wait: bool = True,
         wait_timeout: float | None = None,
         client: DeepInfraClient | None = None,
@@ -117,11 +145,13 @@ class Sandbox:
         """Create a sandbox; by default block until it is running.
 
         ``image`` boots a public container image instead of the default one.
-        ``wait_timeout`` defaults to 300 s, or 600 s with an image, whose first
+        ``network`` limits what the sandbox can reach: "public" (the default),
+        "allowlist" (only api.deepinfra.com, and DNS) or "blocked".
+        ``wait_timeout`` defaults to 300 s, or 720 s with an image, whose first
         pull can take minutes.
         """
         client = client or default_client()
-        reply = client.request(cls._create_spec(plan, image, timeout, tags)).json()
+        reply = client.request(cls._create_spec(plan, image, timeout, tags, network)).json()
         sandbox = cls(SandboxInfo(sandbox_id=reply["sandbox_id"]), client=client)
         if wait:
             sandbox.wait_until_running(timeout=_wait_timeout(wait_timeout, image))
@@ -137,13 +167,14 @@ class Sandbox:
         image: str = "",
         timeout: Duration | None = None,
         tags: Mapping[str, str] | None = None,
+        network: NetworkRule | None = None,
         wait: bool = True,
         wait_timeout: float | None = None,
         client: DeepInfraClient | None = None,
     ) -> Sandbox:
         client = client or default_client()
         reply = (
-            await client.arequest(cls._create_spec(plan, image, timeout, tags))
+            await client.arequest(cls._create_spec(plan, image, timeout, tags, network))
         ).json()
         sandbox = cls(SandboxInfo(sandbox_id=reply["sandbox_id"]), client=client)
         if wait:
@@ -231,7 +262,7 @@ class Sandbox:
         return self
 
     def wait_until_running(self, timeout: float | None = None) -> Sandbox:
-        """``timeout`` defaults to 300 s, or 600 s for a custom image."""
+        """``timeout`` defaults to 300 s, or 720 s for a custom image."""
         return self._wait_for_state(_RUNNING, timeout)
 
     def wait_until_stopped(self, timeout: float = _DEFAULT_WAIT_TIMEOUT) -> Sandbox:
@@ -277,6 +308,90 @@ class Sandbox:
         if wait:
             await self.await_until_running(timeout=wait_timeout)
 
+    def set_network(
+        self,
+        rule: NetworkRule,
+        *,
+        allow: Sequence[str] | None = None,
+        wait: bool = True,
+        wait_timeout: float = _NETWORK_WAIT_TIMEOUT,
+    ) -> SandboxNetwork:
+        """Change what a running or stopped sandbox can reach.
+
+        ``rule`` is "public", "allowlist" or "blocked", or a whole rule such as
+        another sandbox's ``network``. By default block until the rule is in
+        force; with ``wait=False`` the returned rule may still be ``pending``.
+        Raises SandboxError if another call changes the rule meanwhile, and
+        SandboxFailedError if the sandbox fails or is deleted during the wait.
+        """
+        spec = self._network_spec(rule, allow)
+        mode = spec.json["mode"]
+        started = time.monotonic()
+        network = self._store_network(self._client.request(spec).json(), mode)
+        poll_error: Exception | None = None
+        for delay in backoff_delays():
+            if not wait or not network.pending:
+                return network
+            if time.monotonic() + delay > started + wait_timeout:
+                raise self._network_timeout_error(wait_timeout, poll_error)
+            time.sleep(delay)
+            poll_error = None
+            try:
+                # Look before each repeat: it must not overwrite a newer rule.
+                self.refresh()
+                network = self._refreshed_network(mode) or network
+                if network.pending:
+                    reply = self._store_network(self._client.request(spec).json(), mode)
+                    if reply.status is None:
+                        # No longer running; only a fresh state tells stopped from failed.
+                        self.refresh()
+                        reply = self._refreshed_network(mode) or reply
+                    network = reply
+            except DeepInfraError as exc:
+                if not _is_transient(exc):
+                    raise
+                poll_error = exc
+        raise AssertionError("unreachable")
+
+    async def aset_network(
+        self,
+        rule: NetworkRule,
+        *,
+        allow: Sequence[str] | None = None,
+        wait: bool = True,
+        wait_timeout: float = _NETWORK_WAIT_TIMEOUT,
+    ) -> SandboxNetwork:
+        import asyncio
+
+        spec = self._network_spec(rule, allow)
+        mode = spec.json["mode"]
+        started = time.monotonic()
+        network = self._store_network((await self._client.arequest(spec)).json(), mode)
+        poll_error: Exception | None = None
+        for delay in backoff_delays():
+            if not wait or not network.pending:
+                return network
+            if time.monotonic() + delay > started + wait_timeout:
+                raise self._network_timeout_error(wait_timeout, poll_error)
+            await asyncio.sleep(delay)
+            poll_error = None
+            try:
+                # Look before each repeat: it must not overwrite a newer rule.
+                await self.arefresh()
+                network = self._refreshed_network(mode) or network
+                if network.pending:
+                    reply = self._store_network((await self._client.arequest(spec)).json(), mode)
+                    if reply.status is None:
+                        # No longer running; only a fresh state tells stopped from failed.
+                        await self.arefresh()
+                        reply = self._refreshed_network(mode) or reply
+                    network = reply
+            except DeepInfraError as exc:
+                if not _is_transient(exc):
+                    raise
+                poll_error = exc
+        raise AssertionError("unreachable")
+
     def terminate(self) -> None:
         self._client.request(_delete_spec(self.id))
 
@@ -287,14 +402,31 @@ class Sandbox:
 
     def exec(self, *command: str, timeout: Duration | None = None) -> ExecResult:
         """Run a command and return its aggregated stdout/stderr/returncode."""
-        with self._client.stream(self._exec_spec(command, timeout)) as response:
-            return fold_exec_events(iter_ndjson(response.iter_lines()))
+        return fold_exec_events(self.exec_stream(*command, timeout=timeout))
 
     async def aexec(
         self, *command: str, timeout: Duration | None = None
     ) -> ExecResult:
-        async with self._client.astream(self._exec_spec(command, timeout)) as response:
-            return await afold_exec_events(aiter_ndjson(response.aiter_lines()))
+        events = self.aexec_stream(*command, timeout=timeout)
+        return fold_exec_events([event async for event in events])
+
+    def exec_stream(
+        self, *command: str, timeout: Duration | None = None
+    ) -> Generator[ExecEvent, None, None]:
+        """Run a command and yield its output while it runs; the last event is its exit.
+
+        The command starts when iteration starts. Leaving the loop early stops the
+        reading, not the command, which runs until it exits or reaches its timeout.
+        But the sandbox no longer counts it as activity, and its idle timeout can
+        stop it: keep the sandbox's idle timeout longer than the command.
+        """
+        return self._exec_events(self._exec_spec(command, timeout))
+
+    def aexec_stream(
+        self, *command: str, timeout: Duration | None = None
+    ) -> AsyncGenerator[ExecEvent, None]:
+        """Iterate it with ``async for``, without ``await``."""
+        return self._aexec_events(self._exec_spec(command, timeout))
 
     def run_python(self, code: str, *, timeout: Duration | None = None) -> ExecResult:
         """Run a Python snippet (python3 -c).
@@ -331,17 +463,33 @@ class Sandbox:
 
     # -- internals --
 
+    def _exec_events(self, spec: RequestSpec) -> Generator[ExecEvent, None, None]:
+        with self._client.stream(spec) as response:
+            yield from iter_exec_events(response.iter_lines())
+
+    async def _aexec_events(self, spec: RequestSpec) -> AsyncGenerator[ExecEvent, None]:
+        async with self._client.astream(spec) as response:
+            async for event in aiter_exec_events(response.aiter_lines()):
+                yield event
+
     def _wait_for_state(self, target: str, timeout: float | None) -> Sandbox:
         started = time.monotonic()
         for delay in backoff_delays():
-            self.refresh()
-            self._check_wait_state(target)
-            if self.state == target:
-                return self
+            poll_error: Exception | None = None
+            try:
+                self.refresh()
+            except DeepInfraError as exc:
+                if not _is_transient(exc):
+                    raise
+                poll_error = exc
+            else:
+                self._check_wait_state(target)
+                if self._reached(target):
+                    return self
             # Set after a refresh: a handle that has not loaded yet has no image.
             limit = _wait_timeout(timeout, self.image)
             if time.monotonic() + delay > started + limit:
-                raise self._wait_timeout_error(target, limit)
+                raise self._wait_timeout_error(target, limit, poll_error)
             time.sleep(delay)
         raise AssertionError("unreachable")
 
@@ -350,15 +498,70 @@ class Sandbox:
 
         started = time.monotonic()
         for delay in backoff_delays():
-            await self.arefresh()
-            self._check_wait_state(target)
-            if self.state == target:
-                return self
+            poll_error: Exception | None = None
+            try:
+                await self.arefresh()
+            except DeepInfraError as exc:
+                if not _is_transient(exc):
+                    raise
+                poll_error = exc
+            else:
+                self._check_wait_state(target)
+                if self._reached(target):
+                    return self
             limit = _wait_timeout(timeout, self.image)
             if time.monotonic() + delay > started + limit:
-                raise self._wait_timeout_error(target, limit)
+                raise self._wait_timeout_error(target, limit, poll_error)
             await asyncio.sleep(delay)
         raise AssertionError("unreachable")
+
+    def _reached(self, target: str) -> bool:
+        """A running sandbox refuses exec until a rule narrower than public is in force."""
+        if self.state != target:
+            return False
+        return target != _RUNNING or not self._restriction_pending
+
+    @property
+    def _restriction_pending(self) -> bool:
+        network = self.network
+        return network is not None and network.mode != "public" and network.pending
+
+    def _network_spec(self, rule: NetworkRule, allow: Sequence[str] | None) -> RequestSpec:
+        return RequestSpec(
+            "PUT",
+            _id_path(self.id, "network"),
+            json=_network_body(rule, allow),
+            timeout=_NETWORK_HTTP_TIMEOUT,
+        )
+
+    def _store_network(self, reply: Any, mode: str) -> SandboxNetwork:
+        network = SandboxNetwork.model_validate(reply)
+        self._info.network = network
+        self._requested_network(mode)
+        return network
+
+    def _refreshed_network(self, mode: str) -> SandboxNetwork | None:
+        """_requested_network() right after a refresh; also raises if the sandbox ended."""
+        self._check_wait_state(_RUNNING)
+        return self._requested_network(mode)
+
+    def _requested_network(self, mode: str) -> SandboxNetwork | None:
+        """The rule last reported; raises if another call replaced the requested one."""
+        network = self.network
+        if network is not None and network.mode != mode:
+            raise SandboxError(
+                f"Network rule of sandbox {self.id} was changed to {network.mode!r} by another call"
+            )
+        return network
+
+    def _network_timeout_error(
+        self, timeout: float, poll_error: Exception | None
+    ) -> SandboxTimeoutError:
+        return SandboxTimeoutError(
+            f"Network rule of sandbox {self.id} still pending after {timeout:.0f}s"
+            f"{_last_poll(poll_error)}",
+            sandbox_id=self.id,
+        )
 
     def _check_wait_state(self, target: str) -> None:
         if self.state in _TERMINAL_STATES and self.state != target:
@@ -369,10 +572,13 @@ class Sandbox:
                 fail_reason=self.fail_reason,
             )
 
-    def _wait_timeout_error(self, target: str, timeout: float) -> SandboxTimeoutError:
+    def _wait_timeout_error(
+        self, target: str, timeout: float, poll_error: Exception | None
+    ) -> SandboxTimeoutError:
+        pending = " with its network rule pending" if self._restriction_pending else ""
         return SandboxTimeoutError(
-            f"Sandbox {self.id} still {self.state!r} (waiting for {target!r}) "
-            f"after {timeout:.0f}s (terminate it if unwanted)",
+            f"Sandbox {self.id} still {self.state!r}{pending} (waiting for {target!r}) "
+            f"after {timeout:.0f}s (terminate it if unwanted){_last_poll(poll_error)}",
             sandbox_id=self.id,
         )
 
@@ -398,6 +604,7 @@ class Sandbox:
         image: str,
         timeout: Duration | None,
         tags: Mapping[str, str] | None,
+        network: NetworkRule | None,
     ) -> RequestSpec:
         body: dict[str, Any] = {
             "plan": plan,
@@ -406,6 +613,8 @@ class Sandbox:
         }
         if image:
             body["image"] = image
+        if network is not None:
+            body["network"] = _network_body(network)
         return RequestSpec("POST", _SANDBOXES, json=body)
 
     @classmethod
@@ -424,7 +633,11 @@ class Sandbox:
 
 
 class SandboxFS:
-    """File transfer to/from a sandbox (absolute paths inside the guest)."""
+    """File transfer to/from a sandbox (absolute paths inside the guest).
+
+    While the server has too many file transfers at once (429), a call is
+    repeated for up to a minute from the first refusal, then raises RateLimitError.
+    """
 
     def __init__(self, sandbox: Sandbox) -> None:
         self._sandbox = sandbox
@@ -454,19 +667,52 @@ class SandboxFS:
             params={"path": path},
             content=data,
             headers={"Content-Type": "application/octet-stream"},
+            busy_timeout=_FS_BUSY_TIMEOUT,
         )
 
     def _read_spec(self, path: str) -> RequestSpec:
-        return RequestSpec("GET", self._content_path(), params={"path": path})
+        return RequestSpec(
+            "GET", self._content_path(), params={"path": path}, busy_timeout=_FS_BUSY_TIMEOUT
+        )
 
     def _content_path(self) -> str:
         return _id_path(self._sandbox.id, "fs", "content")
+
+
+def _network_body(rule: NetworkRule, allow: Sequence[str] | None = None) -> dict[str, Any]:
+    """The wire form of a rule; the server refuses a list its mode does not take."""
+    given: Sequence[str] | None
+    if isinstance(rule, SandboxNetwork):
+        mode = rule.mode
+        given = rule.allow if "allow" in rule.model_fields_set else None
+    elif isinstance(rule, str):
+        mode, given = rule, None
+    else:
+        mode, given = rule["mode"], rule.get("allow")
+    if allow is not None:
+        given = allow
+    if given is None:
+        given = _DEFAULT_ALLOW if mode == "allowlist" else ()
+    if isinstance(given, str):
+        given = [given]
+    return {"mode": mode, "allow": list(given)}
 
 
 def _wait_timeout(wait_timeout: float | None, image: str) -> float:
     if wait_timeout is not None:
         return wait_timeout
     return _IMAGE_WAIT_TIMEOUT if image else _DEFAULT_WAIT_TIMEOUT
+
+
+def _last_poll(error: Exception | None) -> str:
+    return f"; the last status check failed: {error}" if error else ""
+
+
+def _is_transient(error: Exception) -> bool:
+    """True for a failed poll that a later one may not repeat: 5xx, 429 or no response."""
+    if isinstance(error, APIStatusError):
+        return error.status_code >= 500 or error.status_code == 429
+    return isinstance(error, APIConnectionError)
 
 
 def _id_path(sandbox_id: str, *suffix: str) -> str:
