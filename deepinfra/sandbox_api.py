@@ -6,7 +6,8 @@
         print(plan.id, plan.vcpu, plan.ram_gb, plan.price_per_hour)
 
     sb = Sandbox.create(plan="small", timeout="10m")
-    r = sb.exec("bash", "-c", "pip install pandas && python -c 'import pandas'")
+    r = sb.exec("bash", "-c", "pip install --break-system-packages pandas"
+                " && python3 -c 'import pandas'")
     print(r.stdout, r.returncode)
     sb.fs.write("/workspace/in.csv", b"a,b\n1,2\n")
     data = sb.fs.read("/workspace/in.csv")
@@ -56,7 +57,7 @@ _EXEC_HTTP_GRACE = 30.0
 _NETWORK_WAIT_TIMEOUT = 60.0
 # One call waits 10 s for the node, and up to about 30 s when the cluster is slow.
 _NETWORK_HTTP_TIMEOUT = 45.0
-# How long an fs call waits for room while the server has too many transfers.
+# How long an fs call that a 429 refuses is repeated, from the first refusal.
 _FS_BUSY_TIMEOUT = 60.0
 # The one list the server takes for "allowlist" for now.
 _DEFAULT_ALLOW = ("api.deepinfra.com",)
@@ -320,7 +321,8 @@ class Sandbox:
         ``rule`` is "public", "allowlist" or "blocked", or a whole rule such as
         another sandbox's ``network``. By default block until the rule is in
         force; with ``wait=False`` the returned rule may still be ``pending``.
-        Raises SandboxError if another call changes the rule meanwhile.
+        Raises SandboxError if another call changes the rule meanwhile, and
+        SandboxFailedError if the sandbox fails or is deleted during the wait.
         """
         spec = self._network_spec(rule, allow)
         mode = spec.json["mode"]
@@ -337,9 +339,14 @@ class Sandbox:
             try:
                 # Look before each repeat: it must not overwrite a newer rule.
                 self.refresh()
-                network = self._requested_network(mode) or network
+                network = self._refreshed_network(mode) or network
                 if network.pending:
-                    network = self._store_network(self._client.request(spec).json(), mode)
+                    reply = self._store_network(self._client.request(spec).json(), mode)
+                    if reply.status is None:
+                        # No longer running; only a fresh state tells stopped from failed.
+                        self.refresh()
+                        reply = self._refreshed_network(mode) or reply
+                    network = reply
             except DeepInfraError as exc:
                 if not _is_transient(exc):
                     raise
@@ -371,9 +378,14 @@ class Sandbox:
             try:
                 # Look before each repeat: it must not overwrite a newer rule.
                 await self.arefresh()
-                network = self._requested_network(mode) or network
+                network = self._refreshed_network(mode) or network
                 if network.pending:
-                    network = self._store_network((await self._client.arequest(spec)).json(), mode)
+                    reply = self._store_network((await self._client.arequest(spec)).json(), mode)
+                    if reply.status is None:
+                        # No longer running; only a fresh state tells stopped from failed.
+                        await self.arefresh()
+                        reply = self._refreshed_network(mode) or reply
+                    network = reply
             except DeepInfraError as exc:
                 if not _is_transient(exc):
                     raise
@@ -528,6 +540,11 @@ class Sandbox:
         self._requested_network(mode)
         return network
 
+    def _refreshed_network(self, mode: str) -> SandboxNetwork | None:
+        """_requested_network() right after a refresh; also raises if the sandbox ended."""
+        self._check_wait_state(_RUNNING)
+        return self._requested_network(mode)
+
     def _requested_network(self, mode: str) -> SandboxNetwork | None:
         """The rule last reported; raises if another call replaced the requested one."""
         network = self.network
@@ -619,7 +636,7 @@ class SandboxFS:
     """File transfer to/from a sandbox (absolute paths inside the guest).
 
     While the server has too many file transfers at once (429), a call is
-    repeated for up to a minute before it raises RateLimitError.
+    repeated for up to a minute from the first refusal, then raises RateLimitError.
     """
 
     def __init__(self, sandbox: Sandbox) -> None:
@@ -676,6 +693,8 @@ def _network_body(rule: NetworkRule, allow: Sequence[str] | None = None) -> dict
         given = allow
     if given is None:
         given = _DEFAULT_ALLOW if mode == "allowlist" else ()
+    if isinstance(given, str):
+        given = [given]
     return {"mode": mode, "allow": list(given)}
 
 

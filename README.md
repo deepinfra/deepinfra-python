@@ -28,7 +28,7 @@ from deepinfra import Sandbox
 
 sb = Sandbox.create(plan="small", timeout="10m")      # blocks until running
 
-r = sb.exec("bash", "-c", "pip install pandas && python -c 'import pandas; print(pandas.__version__)'")
+r = sb.exec("bash", "-c", "pip install --break-system-packages pandas && python3 -c 'import pandas; print(pandas.__version__)'")
 print(r.stdout, r.stderr, r.returncode)
 
 out = sb.run_python("print(21 * 2)").check()          # .check() raises on non-zero exit
@@ -78,16 +78,18 @@ sb.set_network("public")                   # works on a running or a stopped san
 ```
 
 `create()` returns once the rule is in force. On a running sandbox
-`set_network()` waits for that too, for up to 60 s (`wait_timeout=`), then
+`set_network()` waits for that too, for about 60 seconds (`wait_timeout=`), then
 raises `SandboxTimeoutError`. With `wait=False` it returns after one call, and
 the rule may still be `pending`: until it is `applied`, the earlier rule may
 still hold, and unless the new rule is `public`, `exec` and `fs` calls raise
 `ConflictError` (409). Call `set_network()` again to wait for it. If another call
-changes the rule meanwhile, `set_network()` raises `SandboxError`. A sandbox with a
-rule other than `public` takes longer to create.
+changes the rule meanwhile, `set_network()` raises `SandboxError`; if the sandbox
+fails or is deleted meanwhile, `SandboxFailedError`. A sandbox with a rule other
+than `public` takes longer to create.
 
-`allowlist` limits where a sandbox connects, not what leaves it. Keep API keys
-with the `compute:sandbox` scope out of it: such a key can change the rule.
+`allowlist` limits where a sandbox connects, not what leaves it. Keep unrestricted
+keys and keys with the `compute:sandbox` scope out of it: such a key can change
+the rule, or create a sandbox without one.
 
 ### Live output
 
@@ -116,6 +118,8 @@ print(sb.exec("docker", "run", "--rm", "hello-world", timeout="5m").stdout)
 ```
 
 See the [docs](https://docs.deepinfra.com/sandboxes/overview#docker).
+
+### Async, patterns and errors
 
 Every method that calls the API has an async twin prefixed with `a`:
 
@@ -159,7 +163,8 @@ Errors are typed: `AuthenticationError` (401), `NotFoundError` (404),
 (429; for sandboxes that's one of the per-account caps, on active sandboxes or
 on all of them with stopped ones included — `TooManySandboxesError` is an
 alias; `fs` calls raise it when there are too many file transfers at once, after
-retrying for up to a minute, so try again later), `CapacityError` (503), plus SDK-side `SandboxTimeoutError` /
+retrying for up to a minute from the first refusal, so try again later),
+`CapacityError` (503), plus SDK-side `SandboxTimeoutError` /
 `SandboxFailedError` / `CommandFailedError`. If `Sandbox.create(wait=True)`
 fails while waiting, the raised error carries `.sandbox_id` so you can
 inspect or terminate the sandbox it created; `SandboxFailedError` also

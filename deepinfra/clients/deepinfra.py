@@ -47,7 +47,8 @@ class RequestSpec:
     path is relative to the client base URL, or a full absolute URL
     (the legacy inference wrappers pass absolute endpoint URLs).
     retry_connect: retry on transport errors (and, for GETs, 502/503/504).
-    busy_timeout: how long to repeat a call that a 429 refuses, in seconds.
+    busy_timeout: how long to repeat a call that a 429 refuses, in seconds
+    from the first refusal; 0 never repeats it.
     """
 
     method: str
@@ -115,12 +116,16 @@ class DeepInfraClient:
     # -- request execution --
 
     def request(self, spec: RequestSpec) -> httpx.Response:
-        give_up = time.monotonic() + spec.busy_timeout
+        give_up: float | None = None
         for delay in _busy_delays():
             try:
                 return self._request(spec)
             except RateLimitError:
-                if not self.max_retries or time.monotonic() + delay > give_up:
+                now = time.monotonic()
+                if give_up is None:
+                    # Not before the first call: a slow upload would use up the time.
+                    give_up = now + spec.busy_timeout
+                if not self.max_retries or now + delay > give_up:
                     raise
             time.sleep(delay)
         raise AssertionError("unreachable")
@@ -128,12 +133,16 @@ class DeepInfraClient:
     async def arequest(self, spec: RequestSpec) -> httpx.Response:
         import asyncio
 
-        give_up = time.monotonic() + spec.busy_timeout
+        give_up: float | None = None
         for delay in _busy_delays():
             try:
                 return await self._arequest(spec)
             except RateLimitError:
-                if not self.max_retries or time.monotonic() + delay > give_up:
+                now = time.monotonic()
+                if give_up is None:
+                    # Not before the first call: a slow upload would use up the time.
+                    give_up = now + spec.busy_timeout
+                if not self.max_retries or now + delay > give_up:
                     raise
             await asyncio.sleep(delay)
         raise AssertionError("unreachable")

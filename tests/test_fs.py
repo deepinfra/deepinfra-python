@@ -99,6 +99,24 @@ def test_fs_gives_up_after_a_minute_of_refusals(client, monkeypatch):
 
 
 @respx.mock
+async def test_fs_counts_the_minute_from_the_first_refusal(client, monkeypatch):
+    now = [0.0]
+
+    def refused_after_a_slow_upload(_request):
+        now[0] += 100
+        return BUSY
+
+    clock = SimpleNamespace(monotonic=lambda: now[0], sleep=lambda _s: None)
+    monkeypatch.setattr(client_module, "time", clock)
+    put = respx.put(FS_URL)
+    put.side_effect = [refused_after_a_slow_upload, httpx.Response(200)] * 2
+    fs = _sandbox(client).fs
+    fs.write("/workspace/a", b"abc")
+    await fs.awrite("/workspace/a", b"abc")
+    assert put.call_count == 4
+
+
+@respx.mock
 def test_other_calls_and_max_retries_0_do_not_repeat_a_429(client):
     route = respx.post(f"{BASE_URL}/v1/sandboxes").mock(return_value=BUSY)
     with pytest.raises(RateLimitError):

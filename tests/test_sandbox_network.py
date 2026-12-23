@@ -10,6 +10,7 @@ from deepinfra import (
     InternalServerError,
     Sandbox,
     SandboxError,
+    SandboxFailedError,
     SandboxInfo,
     SandboxNetwork,
     SandboxTimeoutError,
@@ -52,6 +53,7 @@ def _body(route, call=-1):
             SandboxNetwork(mode="blocked", status="applied"),
             {"mode": "blocked", "allow": []},
         ),
+        ({"mode": "allowlist", "allow": "x.com"}, {"mode": "allowlist", "allow": ["x.com"]}),
         # An empty list is not widened to the default one: the server refuses it.
         ({"mode": "allowlist", "allow": []}, {"mode": "allowlist", "allow": []}),
     ],
@@ -151,6 +153,47 @@ async def test_aset_network_does_not_overwrite_a_newer_rule(client):
     with pytest.raises(SandboxError, match="changed to 'public'"):
         await _handle(client).aset_network("blocked")
     assert put.call_count == 1
+
+
+def _ended_while_pending(state, seen_by):
+    pending = _info(network=_network("blocked", "pending"))
+    ended = {**_info(state, _network("blocked")), "fail_reason": "node lost"}
+    looks = [ended] if seen_by == "look" else [pending, ended]
+    respx.get(SB_URL).side_effect = [httpx.Response(200, json=look) for look in looks]
+    respx.put(f"{SB_URL}/network").side_effect = [
+        httpx.Response(200, json=_network("blocked", status)) for status in ("pending", None)
+    ]
+
+
+@respx.mock
+@pytest.mark.parametrize("seen_by", ["look", "repeat"])
+@pytest.mark.parametrize("state", ["failed", "deleted"])
+async def test_set_network_raises_if_the_sandbox_ends_while_it_waits(client, state, seen_by):
+    match = f"entered state '{state}': node lost"
+    _ended_while_pending(state, seen_by)
+    with pytest.raises(SandboxFailedError, match=match) as excinfo:
+        _handle(client).set_network("blocked")
+    assert excinfo.value.fail_reason == "node lost"
+    _ended_while_pending(state, seen_by)
+    with pytest.raises(SandboxFailedError, match=match):
+        await _handle(client).aset_network("blocked")
+
+
+@respx.mock
+@pytest.mark.parametrize("seen_by", ["look", "repeat"])
+@pytest.mark.parametrize("state", ["stopping", "stopped"])
+async def test_set_network_returns_if_the_sandbox_stops_while_it_waits(client, state, seen_by):
+    _ended_while_pending(state, seen_by)
+    assert _handle(client).set_network("blocked").status is None
+    _ended_while_pending(state, seen_by)
+    assert (await _handle(client).aset_network("blocked")).status is None
+
+
+@respx.mock
+def test_set_network_takes_one_host_as_a_string(client):
+    put = respx.put(f"{SB_URL}/network").respond(json=_network("allowlist", "applied"))
+    _handle(client).set_network("allowlist", allow="api.deepinfra.com")
+    assert _body(put) == {"mode": "allowlist", "allow": API_HOSTS}
 
 
 @respx.mock
