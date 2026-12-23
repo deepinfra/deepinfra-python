@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.5.0 (unreleased)
+## 0.5.0 (2026-12-23)
 
 - New: `Sandbox.create()` / `acreate()` take `network`: `"public"` (the
   default), `"allowlist"` (only `api.deepinfra.com`, and DNS) or `"blocked"`.
